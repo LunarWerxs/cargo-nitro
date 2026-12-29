@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cli:
+    name: CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  driver:
+    name: Driver + Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-21
+          components: rustc-dev, rustc-codegen-cranelift-preview, llvm-tools
+      - name: Build cargo-ferrojet (stable)
+        run: cargo build --release
+      - name: Build ferrojet-driver (nightly-2026-12-21)
+        working-directory: driver
+        run: cargo +nightly-2026-12-21 build --release
+      - name: Smoke test (MISS then HIT with ferrojet-driver)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp driver/target/release/ferrojet-driver.exe target/release/ferrojet-driver.exe
+            BIN="$PWD/target/release/cargo-ferrojet.exe"
+          else
+            cp driver/target/release/ferrojet-driver target/release/ferrojet-driver
+            BIN="$PWD/target/release/cargo-ferrojet"
+          fi
+          TMP_DIR="$(mktemp -d)"
+          mkdir -p "$TMP_DIR/proj/src"
+          cat > "$TMP_DIR/proj/Cargo.toml" <<'EOF'
+          [package]
+          name = "fj_smoke"
+          version = "0.1.0"
+          edition = "2024"
+          EOF
+          cat > "$TMP_DIR/proj/src/main.rs" <<'EOF'
+          fn main() {
+              println!("ferrojet-smoke-ok");
+          }
+          EOF
+          export FERROJET_CAS_DIR="$TMP_DIR/cas"
+          export FERROJET_LOG=1
+          export FERROJET_LOG_LLVM=1
+          "$BIN" status
+          LOG1="$TMP_DIR/build1.log"
+          LOG2="$TMP_DIR/build2.log"
+          (cd "$TMP_DIR/proj" && CARGO_TARGET_DIR="$TMP_DIR/t1" "$BIN" build 2>&1 | tee "$LOG1")
+          grep -q "MISS fj_smoke" "$LOG1"
+          (cd "$TMP_DIR/proj" && CARGO_TARGET_DIR="$TMP_DIR/t2" "$BIN" build 2>&1 | tee "$LOG2")
+          grep -q "HIT  fj_smoke" "$LOG2"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            OUT="$("$TMP_DIR/t2/debug/fj_smoke.exe")"
+          else
+            OUT="$("$TMP_DIR/t2/debug/fj_smoke")"
+          fi
+          test "$OUT" = "ferrojet-smoke-ok"
+          echo "Smoke test passed: $OUT"

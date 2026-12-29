@@ -1,0 +1,15 @@
+[package]
+name = "ferrojet-driver"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Optional nightly rustc driver for FerroJet (Cranelift with automatic LLVM fallback for raw asm + dependency borrowck skip)"
+repository = "https://github.com/LunarWerxs/FerroJet"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16

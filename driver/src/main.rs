@@ -1,0 +1,378 @@
+//! `ferrojet-driver`: Optional CPU-only nightly `rustc` driver for FerroJet.
+//!
+//! Capabilities (all opt-in via env vars, safe by default):
+//! - `FERROJET_LAZY=1`:
+//!   * Skips redundant `mir_borrowck` on already-verified third-party crates.io dependencies
+//!     (detected via `--cap-lints allow`), while preserving consts/statics/anon-consts and
+//!     opaque return types (`async fn` / `-> impl Trait`).
+//!   * First-party workspace crates ALWAYS run full real borrow checking.
+//!   * Set `FERROJET_STRICT_BORROWCK=1` to keep borrow checking on dependencies too.
+//! - `FERROJET_CRANELIFT=1`:
+//!   * On unoptimized debug builds (`opt-level=0`, no LTO), routes codegen to Cranelift
+//!     (`-Zcodegen-backend=cranelift`) while automatically keeping LLVM for any crate
+//!     whose `src/` or `OUT_DIR` uses `global_asm!` or `naked_asm!`.
+//! - `FERROJET_FORCE_OPT0=1`:
+//!   * Forces `opt-level=0` (and `debuginfo=0` on deps) on non-LTO dev builds.
+//! - `FERROJET_THREADS=N`:
+//!   * Enables parallel rustc frontend (`-Zthreads=N`).
+//! - `FERROJET_ITEMS_ONLY=1`:
+//!   * Stops right after item/type analysis for ultra-fast signature/type checking.
+//! - `FERROJET_LOG=1` / `FERROJET_LOG_LLVM=1`:
+//!   * Logs per-crate timing, skipped dep borrowck count, and LLVM fallbacks to stderr.
+
+#![feature(rustc_private)]
+
+extern crate rustc_data_structures;
+extern crate rustc_driver;
+extern crate rustc_errors;
+extern crate rustc_hir;
+extern crate rustc_interface;
+extern crate rustc_middle;
+extern crate rustc_session;
+extern crate rustc_span;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use rustc_data_structures::fx::FxIndexMap;
+use rustc_driver::{Callbacks, Compilation};
+use rustc_errors::ErrorGuaranteed;
+use rustc_interface::interface;
+use rustc_middle::ty::{DefinitionSiteHiddenType, TyCtxt};
+use rustc_middle::util::Providers;
+use rustc_session::config::OptLevel;
+use rustc_span::def_id::LocalDefId;
+
+type BorrowckRet<'tcx> =
+    Result<&'tcx FxIndexMap<LocalDefId, DefinitionSiteHiddenType<'tcx>>, ErrorGuaranteed>;
+type OrigMirBorrowck<'tcx> = fn(TyCtxt<'tcx>, LocalDefId) -> BorrowckRet<'tcx>;
+
+static IS_DEP_CRATE: AtomicBool = AtomicBool::new(false);
+static SKIP_DEP_BORROWCK: AtomicBool = AtomicBool::new(false);
+static SKIPPED_BORROWCK: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MIR_BORROWCK: OnceLock<usize> = OnceLock::new();
+
+fn env_on(name: &str) -> bool {
+    std::env::var(name).as_deref() == Ok("1")
+}
+
+fn is_dep_args(args: &[String]) -> bool {
+    if env_on("FERROJET_DEP") {
+        return true;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--cap-lints" && args.get(i + 1).is_some_and(|v| v == "allow") {
+            return true;
+        }
+        if args[i] == "--cap-lints=allow" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_non_x86_64_arch_path(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    const OTHER_ARCHES: &[&str] = &[
+        "aarch64", "arm64", "armv7", "arm.rs", "/arm/", "\\arm\\", "riscv", "wasm", "mips",
+        "s390x", "powerpc", "ppc64", "loongarch", "sparc",
+    ];
+    OTHER_ARCHES.iter().any(|tok| lower.contains(tok))
+}
+
+fn code_has_unsupported_asm(bytes: &[u8], strict: bool) -> bool {
+    if !strict {
+        return bytes.windows(11).any(|w| w == b"global_asm!")
+            || bytes.windows(10).any(|w| w == b"naked_asm!");
+    }
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        if code.contains("global_asm!") || code.contains("naked_asm!") {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_has_unsupported_asm(dir: &std::path::Path, depth: usize, strict: bool) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if strict && is_non_x86_64_arch_path(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            if let Some(hit) = dir_has_unsupported_asm(&path, depth - 1, strict) {
+                return Some(hit);
+            }
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && let Ok(bytes) = std::fs::read(&path)
+            && code_has_unsupported_asm(&bytes, strict)
+        {
+            return Some(path.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// Cranelift does not always emit symbols for `global_asm!` / `naked_asm!` blocks
+/// (e.g. SIMD dispatch tables generated into `OUT_DIR`). Keep LLVM for ONLY those crates.
+fn find_unsupported_cranelift_asm(args: &[String], strict: bool) -> Option<String> {
+    if let Ok(out_dir) = std::env::var("OUT_DIR") {
+        let p = std::path::Path::new(&out_dir);
+        if p.is_dir()
+            && let Some(hit) = dir_has_unsupported_asm(p, 2, strict)
+        {
+            return Some(hit);
+        }
+    }
+    if let Some(src) = args.iter().find(|a| a.ends_with(".rs"))
+        && let Some(parent) = std::path::Path::new(src).parent()
+        && parent.is_dir()
+        && let Some(hit) = dir_has_unsupported_asm(parent, 2, strict)
+    {
+        return Some(hit);
+    }
+    None
+}
+
+fn find_crate_name(args: &[String]) -> &str {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--crate-name" {
+            return args.get(i + 1).map(|s| s.as_str()).unwrap_or("?");
+        }
+        if let Some(v) = args[i].strip_prefix("--crate-name=") {
+            return v;
+        }
+        i += 1;
+    }
+    "?"
+}
+
+fn has_flag(args: &[String], needle: &str) -> bool {
+    args.iter().any(|a| a.contains(needle))
+}
+
+fn has_lto(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let val = if a == "-C" {
+            args.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+        } else if let Some(rest) = a.strip_prefix("-C") {
+            rest
+        } else {
+            ""
+        };
+        if let Some(lto) = val.strip_prefix("lto=")
+            && lto != "off"
+            && lto != "no"
+            && lto != "false"
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_debug_no_lto(args: &[String]) -> bool {
+    let mut opt_level_nonzero = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let val = if a == "-C" {
+            args.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+        } else if let Some(rest) = a.strip_prefix("-C") {
+            rest
+        } else {
+            ""
+        };
+        if let Some(opt) = val.strip_prefix("opt-level=")
+            && opt != "0"
+        {
+            opt_level_nonzero = true;
+        }
+        i += 1;
+    }
+    !opt_level_nonzero && !has_lto(args)
+}
+
+/// Rewrite `-C opt-level=<nonzero>` to `opt-level=0`, and on external deps replace
+/// `-C debuginfo=<x>` with `debuginfo=0` (and append `debuginfo=0` if absent).
+fn apply_force_opt0(args: &mut Vec<String>, is_dep: bool) {
+    let mut saw_opt = false;
+    let mut saw_dbg = false;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-C"
+            && let Some(val) = args.get_mut(i + 1)
+        {
+            if val.starts_with("opt-level=") {
+                *val = "opt-level=0".to_string();
+                saw_opt = true;
+            } else if is_dep && val.starts_with("debuginfo=") {
+                *val = "debuginfo=0".to_string();
+                saw_dbg = true;
+            }
+            i += 2;
+            continue;
+        }
+        if args[i].starts_with("-Copt-level=") {
+            args[i] = "-Copt-level=0".to_string();
+            saw_opt = true;
+        } else if is_dep && args[i].starts_with("-Cdebuginfo=") {
+            args[i] = "-Cdebuginfo=0".to_string();
+            saw_dbg = true;
+        }
+        i += 1;
+    }
+    if !saw_opt {
+        args.push("-C".to_string());
+        args.push("opt-level=0".to_string());
+    }
+    if is_dep && !saw_dbg {
+        args.push("-C".to_string());
+        args.push("debuginfo=0".to_string());
+    }
+}
+
+fn ferrojet_mir_borrowck<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> BorrowckRet<'tcx> {
+    if SKIP_DEP_BORROWCK.load(Ordering::Relaxed) {
+        // Fast skip only for external dependency crates when body has no const/static eval
+        // or opaque return type (`async fn` / `-> impl Trait`) that feeds into item types.
+        let def_kind = tcx.def_kind(def_id);
+        let needs_real = matches!(
+            def_kind,
+            rustc_hir::def::DefKind::Const { .. }
+                | rustc_hir::def::DefKind::AssocConst { .. }
+                | rustc_hir::def::DefKind::Static { .. }
+                | rustc_hir::def::DefKind::AnonConst
+        ) || !tcx.opaque_types_defined_by(def_id).is_empty();
+        if !needs_real {
+            SKIPPED_BORROWCK.fetch_add(1, Ordering::Relaxed);
+            return Ok(tcx.arena.alloc(FxIndexMap::default()));
+        }
+    }
+    let ptr = *ORIG_MIR_BORROWCK.get().expect("orig mir_borrowck saved");
+    let orig: OrigMirBorrowck<'tcx> = unsafe { std::mem::transmute(ptr) };
+    orig(tcx, def_id)
+}
+
+fn override_queries(_session: &rustc_session::Session, providers: &mut Providers) {
+    let orig = providers.queries.mir_borrowck;
+    let _ = ORIG_MIR_BORROWCK.set(orig as usize);
+    providers.queries.mir_borrowck = ferrojet_mir_borrowck;
+}
+
+struct FerroJetCallbacks {
+    start: Instant,
+    is_dep: bool,
+    items_only: bool,
+    log: bool,
+}
+
+impl Callbacks for FerroJetCallbacks {
+    fn config(&mut self, config: &mut interface::Config) {
+        if config.opts.optimize == OptLevel::No && env_on("FERROJET_HINT_UNUSED") && self.is_dep {
+            config.opts.unstable_opts.hint_mostly_unused = true;
+        }
+        if SKIP_DEP_BORROWCK.load(Ordering::Relaxed) {
+            config.override_queries = Some(override_queries);
+        }
+    }
+
+    fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
+        if self.log {
+            let krate = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+            let skipped = SKIPPED_BORROWCK.load(Ordering::Relaxed);
+            let ms = self.start.elapsed().as_millis();
+            eprintln!(
+                "[ferrojet-driver] crate={krate} dep={} skipped_borrowck={skipped} elapsed_ms={ms}",
+                self.is_dep
+            );
+        }
+        if self.items_only {
+            Compilation::Stop
+        } else {
+            Compilation::Continue
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let start = Instant::now();
+    let mut args: Vec<String> = std::env::args().collect();
+
+    if args.is_empty() {
+        args.push("rustc".to_string());
+    }
+
+    let is_probe = args.iter().any(|a| {
+        a == "-vV" || a == "-V" || a == "--version" || a == "--print" || a.starts_with("--print=")
+    });
+
+    let is_dep = !is_probe && is_dep_args(&args);
+    IS_DEP_CRATE.store(is_dep, Ordering::Relaxed);
+
+    let lazy = !is_probe && env_on("FERROJET_LAZY");
+    let skip_dep_bck = lazy && is_dep && !env_on("FERROJET_STRICT_BORROWCK");
+    SKIP_DEP_BORROWCK.store(skip_dep_bck, Ordering::Relaxed);
+
+    if !is_probe && env_on("FERROJET_HINT_UNUSED") && is_dep && !has_flag(&args, "hint-mostly-unused") {
+        args.push("-Zhint-mostly-unused".to_string());
+    }
+
+    let force_opt0 = !is_probe && env_on("FERROJET_FORCE_OPT0") && !has_lto(&args);
+    if force_opt0 {
+        apply_force_opt0(&mut args, is_dep);
+    }
+
+    // Route non-LTO debug builds to Cranelift, keeping LLVM for any crate with global_asm!/naked_asm!.
+    if !is_probe
+        && env_on("FERROJET_CRANELIFT")
+        && !has_lto(&args)
+        && (is_debug_no_lto(&args) || force_opt0)
+        && !has_flag(&args, "codegen-backend")
+    {
+        let strict_scan = std::env::var("FERROJET_STRICT_ASM_SCAN").as_deref() != Ok("0");
+        if let Some(hit) = find_unsupported_cranelift_asm(&args, strict_scan) {
+            if env_on("FERROJET_LOG_LLVM") {
+                eprintln!(
+                    "[ferrojet-driver] LLVM_FALLBACK crate={} file={hit}",
+                    find_crate_name(&args)
+                );
+            }
+        } else {
+            args.push("-Zcodegen-backend=cranelift".to_string());
+        }
+    }
+
+    if !is_probe
+        && !has_flag(&args, "-Zthreads")
+        && let Ok(raw) = std::env::var("FERROJET_THREADS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n > 1
+    {
+        args.push(format!("-Zthreads={n}"));
+    }
+
+    let mut callbacks = FerroJetCallbacks {
+        start,
+        is_dep,
+        items_only: !is_probe && env_on("FERROJET_ITEMS_ONLY"),
+        log: !is_probe && env_on("FERROJET_LOG"),
+    };
+
+    rustc_driver::catch_with_exit_code(|| {
+        rustc_driver::compiler_entrypoint(&args, &mut callbacks);
+    })
+}
