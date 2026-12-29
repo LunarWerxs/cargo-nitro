@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 404" width="860" height="404" role="img" aria-label="FerroJet benchmark comparison chart">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#11161F"/>
+    </linearGradient>
+    <linearGradient id="barStock" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B4352"/>
+      <stop offset="100%" stop-color="#4E5869"/>
+    </linearGradient>
+    <linearGradient id="barCold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="barWarm" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #F0F6FC; }
+    .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8B949E; }
+    .group { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #E6EDF3; }
+    .label { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9DA7B3; }
+    .value { font: 600 12px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #E6EDF3; }
+    .value-hi { font: 700 12px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #FDBA74; }
+    .legend { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #9DA7B3; }
+    .foot { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #6E7681; }
+  </style>
+
+  <!-- Card -->
+  <rect x="0.5" y="0.5" width="859" height="403" rx="12" fill="url(#bg)" stroke="#30363D"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="title">End-to-End Build Time (shorter is better)</text>
+  <text x="28" y="53" class="subtitle">Real stopwatch runs on 4-core Windows &amp; Linux runners · Scaled per project · Clean target directory</text>
+
+  <!-- Legend -->
+  <rect x="502" y="24" width="11" height="11" rx="3" fill="url(#barStock)"/>
+  <text x="518" y="33" class="legend">Stock Cargo (0% hit)</text>
+  <rect x="640" y="24" width="11" height="11" rx="3" fill="url(#barCold)"/>
+  <text x="656" y="33" class="legend">FerroJet Cold</text>
+  <rect x="742" y="24" width="11" height="11" rx="3" fill="url(#barWarm)"/>
+  <text x="758" y="33" class="legend">FerroJet Warm</text>
+
+  <line x1="28" y1="68" x2="832" y2="68" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Group 1: 349-crate Windows Desktop App (max 273.7s = 410px) -->
+  <text x="28" y="94" class="group">349-crate Windows Desktop App</text>
+  <text x="28" y="116" class="label">Stock Cargo (0% hit)</text>
+  <rect x="240" y="104" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="104" width="410" height="15" rx="4" fill="url(#barStock)"/>
+  <text x="660" y="116" class="value">273.7s</text>
+
+  <text x="28" y="138" class="label">FerroJet Cold (0% hit)</text>
+  <rect x="240" y="126" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="126" width="146.5" height="15" rx="4" fill="url(#barCold)"/>
+  <text x="396.5" y="138" class="value">97.8s  (2.8× faster)</text>
+
+  <text x="28" y="160" class="label">FerroJet Warm (99.7% hit)</text>
+  <rect x="240" y="148" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="148" width="16" height="15" rx="4" fill="url(#barWarm)"/>
+  <text x="266" y="160" class="value-hi">10.7s  (25.6× faster)</text>
+
+  <line x1="28" y1="176" x2="832" y2="176" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Group 2: 174-crate Windows Desktop App (max 161.8s = 410px) -->
+  <text x="28" y="198" class="group">174-crate Windows Desktop App</text>
+  <text x="28" y="220" class="label">Stock Cargo (0% hit)</text>
+  <rect x="240" y="208" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="208" width="410" height="15" rx="4" fill="url(#barStock)"/>
+  <text x="660" y="220" class="value">161.8s</text>
+
+  <text x="28" y="242" class="label">FerroJet Cold (0% hit)</text>
+  <rect x="240" y="230" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="230" width="86.2" height="15" rx="4" fill="url(#barCold)"/>
+  <text x="336.2" y="242" class="value">34.0s  (4.8× faster)</text>
+
+  <text x="28" y="264" class="label">FerroJet Warm (98.9% hit)</text>
+  <rect x="240" y="252" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="252" width="100.9" height="15" rx="4" fill="url(#barWarm)"/>
+  <text x="350.9" y="264" class="value-hi">39.8s  (4.1× faster)*</text>
+
+  <line x1="28" y1="280" x2="832" y2="280" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Group 3: 109-crate Linux Workspace (max 57.3s = 410px) -->
+  <text x="28" y="302" class="group">109-crate Linux Workspace</text>
+  <text x="28" y="324" class="label">Stock Cargo (0% hit)</text>
+  <rect x="240" y="312" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="312" width="410" height="15" rx="4" fill="url(#barStock)"/>
+  <text x="660" y="324" class="value">57.3s</text>
+
+  <text x="28" y="346" class="label">FerroJet Cold (0% hit)</text>
+  <rect x="240" y="334" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="334" width="196.1" height="15" rx="4" fill="url(#barCold)"/>
+  <text x="446.1" y="346" class="value">27.4s  (2.1× faster)</text>
+
+  <text x="28" y="368" class="label">FerroJet Warm (100% hit)</text>
+  <rect x="240" y="356" width="410" height="15" rx="4" fill="#161B22"/>
+  <rect x="240" y="356" width="17.2" height="15" rx="4" fill="url(#barWarm)"/>
+  <text x="267.2" y="368" class="value-hi">2.4s  (12.5× faster)</text>
+
+  <!-- Footnote -->
+  <text x="28" y="390" class="foot">* Empty target directories re-run C build.rs scripts on the 174-crate app. Stock Cargo has no cross-target cache (0% hit on clean target/).</text>
+</svg>
