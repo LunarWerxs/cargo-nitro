@@ -2,6 +2,17 @@
 
 All notable changes to FerroJet are documented in this file.
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- **`@response` file expansion**: expands compiler `@file` response arguments cleanly so large invocations keep accurate cache keys.
+- **Environment variable dependency tracking**: tracks environment variables that affect compilation so cache hits stay sound.
+- **`CACHEDIR.TAG` marker**: marks the FerroJet cache directory with the standard `CACHEDIR.TAG` so backup and indexing tools skip it automatically.
+
+### Improved
+- **Hardened CAS & streaming wrapper**: improved cache integrity handling, fast linker injection, and streaming stdout/stderr pass-through.
+- **Throttled LRU touch**: reduces filesystem metadata writes on repeated cache hits.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

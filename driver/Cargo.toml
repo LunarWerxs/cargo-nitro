@@ -1,6 +1,6 @@
 [package]
 name = "ferrojet-driver"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Optional nightly rustc driver for FerroJet (Cranelift with automatic LLVM fallback for raw asm + dependency borrowck skip)"
