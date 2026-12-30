@@ -116,3 +116,113 @@ pub fn existing_dep_files(depfile: &Path, content: &str) -> Vec<String> {
     }
     out.into_iter().collect()
 }
+
+/// Unescape a rustc `# env-dep:` value (handles `\n`, `\r`, `\t`, `\0`, `\\`).
+fn unescape_env_dep(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extract `# env-dep:` entries from a rustc `.d` file.
+/// Distinguishes unset variables (`None`) from set-empty variables (`Some("")`).
+pub fn parse_env_deps(content: &str) -> Vec<(String, Option<String>)> {
+    let mut map = std::collections::BTreeMap::new();
+    for raw in content.lines() {
+        let line = raw.trim_start();
+        let Some(rest) = line.strip_prefix("# env-dep:") else {
+            continue;
+        };
+        if let Some((name, val)) = rest.split_once('=') {
+            let name = name.trim();
+            if !name.is_empty() {
+                map.insert(name.to_string(), Some(unescape_env_dep(val)));
+            }
+        } else {
+            let name = rest.trim();
+            if !name.is_empty() {
+                map.insert(name.to_string(), None);
+            }
+        }
+    }
+    map.into_iter().collect()
+}
+
+/// Encode `(name, Option<value>)` env deps into a lossless line-based format for CAS storage.
+pub fn encode_env_deps(deps: &[(String, Option<String>)]) -> String {
+    let mut out = String::new();
+    for (name, val) in deps {
+        let mut esc_name = String::with_capacity(name.len());
+        for ch in name.chars() {
+            match ch {
+                '\\' => esc_name.push_str("\\\\"),
+                '\n' => esc_name.push_str("\\n"),
+                '\r' => esc_name.push_str("\\r"),
+                '\t' => esc_name.push_str("\\t"),
+                '\0' => esc_name.push_str("\\0"),
+                other => esc_name.push(other),
+            }
+        }
+        match val {
+            None => {
+                out.push_str(&esc_name);
+                out.push_str("\t0\n");
+            }
+            Some(v) => {
+                out.push_str(&esc_name);
+                out.push_str("\t1\t");
+                for ch in v.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        '\0' => out.push_str("\\0"),
+                        other => out.push(other),
+                    }
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Decode env deps written by `encode_env_deps`.
+pub fn decode_env_deps(content: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let (Some(name), Some(flag)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let key = unescape_env_dep(name);
+        if flag == "0" {
+            out.push((key, None));
+        } else if flag == "1" {
+            out.push((key, Some(unescape_env_dep(parts.next().unwrap_or("")))));
+        }
+    }
+    out
+}

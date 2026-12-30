@@ -2,6 +2,7 @@
 //! Soundly caches ALL crate types (`rlib`, `proc-macro`, `bin`, `cdylib`, `dylib`, `staticlib`)
 //! using full SHA-256 content hashes of args, env, `--extern` inputs, `OUT_DIR`, and `.d` depfiles.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -12,6 +13,43 @@ use crate::cas::{self, ArtifactSpec};
 use crate::depfile;
 use crate::hash::Hasher;
 
+const MAX_RESPONSE_FILE_DEPTH: usize = 8;
+
+/// Expand rustc `@response` files (one argument per line, trimmed, blank lines ignored) up to
+/// `MAX_RESPONSE_FILE_DEPTH` levels so flag inspection, path normalization, `-C incremental=`
+/// stripping, and `--extern .rlib -> .rmeta` pipelining work identically when Cargo spills long
+/// Windows command lines into `@*.rsp`. Original args are still passed to rustc verbatim.
+pub(crate) fn expand_response_files(args: &[String]) -> Cow<'_, [String]> {
+    if !args
+        .iter()
+        .any(|a| a.starts_with('@') && Path::new(&a[1..]).is_file())
+    {
+        return Cow::Borrowed(args);
+    }
+    let mut out = Vec::with_capacity(args.len() * 2);
+    expand_response_files_inner(args, 0, &mut out);
+    Cow::Owned(out)
+}
+
+fn expand_response_files_inner(args: &[String], depth: usize, out: &mut Vec<String>) {
+    for a in args {
+        if depth < MAX_RESPONSE_FILE_DEPTH
+            && let Some(path_str) = a.strip_prefix('@')
+            && let Ok(content) = fs::read_to_string(path_str)
+        {
+            let nested: Vec<String> = content
+                .lines()
+                .map(|l| l.trim_end_matches('\r'))
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.to_string())
+                .collect();
+            expand_response_files_inner(&nested, depth + 1, out);
+            continue;
+        }
+        out.push(a.clone());
+    }
+}
+
 pub fn run_wrapper(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("cargo-ferrojet --wrapper: missing rustc command");
@@ -19,8 +57,11 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     }
     let rustc = &args[0];
     let rustc_args = &args[1..];
+    let expanded_args = expand_response_files(rustc_args);
+    let inspected_args: &[String] = &expanded_args;
 
-    if std::env::var("FERROJET_DISABLE").as_deref() == Ok("1") || should_passthrough(rustc_args) {
+    if std::env::var("FERROJET_DISABLE").as_deref() == Ok("1") || should_passthrough(inspected_args)
+    {
         return exec_passthrough(rustc, rustc_args);
     }
 
@@ -31,7 +72,7 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let has_custom_driver = custom_driver.is_some();
     let effective_rustc = custom_driver.unwrap_or_else(|| rustc.clone());
 
-    let out_dir_flag = find_flag_value(rustc_args, "--out-dir").map(PathBuf::from);
+    let out_dir_flag = find_flag_value(inspected_args, "--out-dir").map(PathBuf::from);
     let Some(out_dir) = out_dir_flag else {
         return exec_passthrough(&effective_rustc, rustc_args);
     };
@@ -40,9 +81,12 @@ pub fn run_wrapper(args: &[String]) -> i32 {
 
     // Inject deterministic /Brepro on Windows MSVC targets (including host proc-macros).
     let mut final_args: Vec<String> = rustc_args.to_vec();
-    if cfg!(windows) && !has_brepro(&final_args) && wants_link(&final_args) {
+    let mut key_args: Vec<String> = inspected_args.to_vec();
+    if cfg!(windows) && !has_brepro(inspected_args) && wants_link(inspected_args) {
         final_args.push("-C".to_string());
         final_args.push("link-arg=/Brepro".to_string());
+        key_args.push("-C".to_string());
+        key_args.push("link-arg=/Brepro".to_string());
     }
 
     let rustc_ver = match std::env::var("FERROJET_RUSTC_VER_HASH")
@@ -56,7 +100,7 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         },
     };
 
-    let primary_key = match compute_primary_key(&rustc_ver, &final_args, &target_root, &out_dir) {
+    let primary_key = match compute_primary_key(&rustc_ver, &key_args, &target_root, &out_dir) {
         Ok(k) => k,
         Err(_) => return exec_passthrough(&effective_rustc, &final_args),
     };
@@ -76,10 +120,10 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         let _ = io::stdout().write_all(&stdout);
         let _ = io::stderr().write_all(&stderr);
         if std::env::var("FERROJET_LOG").as_deref() == Ok("1") {
-            let krate = find_flag_value(&final_args, "--crate-name").unwrap_or("?");
+            let krate = find_flag_value(&key_args, "--crate-name").unwrap_or("?");
             eprintln!("[cargo-ferrojet] HIT  {krate}");
         }
-        record_stat("HIT", &final_args);
+        record_stat("HIT", &key_args);
         return 0;
     }
 
@@ -92,7 +136,7 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         .stderr(Stdio::piped());
     // Metadata-only checks (e.g. `cargo ferrojet check`) perform no codegen; skip recursive
     // `global_asm!`/`naked_asm!` filesystem scans inside `ferrojet-driver`.
-    if has_custom_driver && is_metadata_only(&final_args) {
+    if has_custom_driver && is_metadata_only(&key_args) {
         cmd.env_remove("FERROJET_CRANELIFT");
         cmd.env_remove("FERROJET_FORCE_OPT0");
     }
@@ -158,30 +202,30 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     if code != 0 {
         return code;
     }
-    record_stat("MISS", &final_args);
+    record_stat("MISS", &key_args);
 
-    if let Some((dep_files, artifacts)) =
-        collect_outputs_and_deps(&final_args, &target_root, &out_dir)
-        && let Some(dep_sig) = cas::hash_dep_list(&dep_files, norm_fn)
+    if let Some(collected) = collect_outputs_and_deps(&key_args, &target_root, &out_dir)
+        && let Some(dep_sig) = cas::hash_dep_list(&collected.deps, norm_fn)
     {
-        let norm_deps: Vec<String> = dep_files.iter().map(|p| norm_fn(p)).collect();
+        let norm_deps: Vec<String> = collected.deps.iter().map(|p| norm_fn(p)).collect();
         let _ = cas::store_entry(&cas::StoreRequest {
             cas_dir: &cas_dir,
             primary_key: &primary_key,
             dep_sig: &dep_sig,
             norm_deps: &norm_deps,
-            artifacts: &artifacts,
+            env_deps: &collected.env_deps,
+            artifacts: &collected.artifacts,
             stdout: &captured_stdout,
             stderr: &captured_stderr,
             target_root: &target_root,
             out_dir: &out_dir,
         });
         if std::env::var("FERROJET_LOG").as_deref() == Ok("1") {
-            let krate = find_flag_value(&final_args, "--crate-name").unwrap_or("?");
+            let krate = find_flag_value(&key_args, "--crate-name").unwrap_or("?");
             eprintln!(
                 "[cargo-ferrojet] MISS {krate} ({} deps, {} outputs)",
-                dep_files.len(),
-                artifacts.len()
+                collected.deps.len(),
+                collected.artifacts.len()
             );
         }
     }
@@ -391,9 +435,11 @@ pub(crate) fn compute_primary_key(
     h.update_str("ferrojet-v2");
     h.update_str(rustc_ver);
 
+    let expanded = expand_response_files(args);
+    let args: &[String] = &expanded;
     let is_linking = wants_link(args);
 
-    // Hash normalized arguments + FULL contents of every `--extern` file and `@response` file.
+    // Hash normalized arguments + FULL contents of every `--extern` file (with `@response` expanded).
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -409,15 +455,6 @@ pub(crate) fn compute_primary_key(
         if a.starts_with("-Cincremental=") {
             i += 1;
             continue;
-        }
-        if let Some(stripped) = a.strip_prefix('@') {
-            let resp_path = Path::new(stripped);
-            if resp_path.is_file() {
-                h.update_str("@resp");
-                let _ = h.update_file(resp_path)?;
-                i += 1;
-                continue;
-            }
         }
         if a == "--extern"
             && let Some(val) = args.get(i + 1)
@@ -527,11 +564,17 @@ fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+struct CollectedOutputs {
+    deps: Vec<String>,
+    env_deps: Vec<(String, Option<String>)>,
+    artifacts: Vec<ArtifactSpec>,
+}
+
 fn collect_outputs_and_deps(
     args: &[String],
     target_root: &Path,
     out_dir: &Path,
-) -> Option<(Vec<String>, Vec<ArtifactSpec>)> {
+) -> Option<CollectedOutputs> {
     let crate_name = find_flag_value(args, "--crate-name")?;
     let extra = args
         .iter()
@@ -575,10 +618,12 @@ fn collect_outputs_and_deps(
     }
 
     let mut deps = Vec::new();
+    let mut env_deps = Vec::new();
     if let Some(dp) = depfile_path
         && let Ok(content) = fs::read_to_string(&dp)
     {
         deps = depfile::existing_dep_files(&dp, &content);
+        env_deps = depfile::parse_env_deps(&content);
     }
 
     // Always include the crate root source file even if `.d` wasn't emitted.
@@ -608,5 +653,9 @@ fn collect_outputs_and_deps(
         return None;
     }
 
-    Some((deps, artifacts))
+    Some(CollectedOutputs {
+        deps,
+        env_deps,
+        artifacts,
+    })
 }

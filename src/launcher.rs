@@ -700,6 +700,6 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             1
         }
     };
-    let _ = cas::prune_to_limit(&cas::default_cas_dir(None), cas::max_cache_bytes());
+    cas::maybe_auto_prune(&cas::default_cas_dir(None));
     code
 }

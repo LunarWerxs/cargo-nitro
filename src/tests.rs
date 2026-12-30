@@ -76,6 +76,7 @@ fn cas_detects_middle_byte_mutation_and_restores_across_targets() {
         primary_key: "deadbeef01",
         dep_sig: &dep_sig,
         norm_deps: &norm_deps,
+        env_deps: &[],
         artifacts: &artifacts,
         stdout: b"out",
         stderr: b"err",
@@ -547,6 +548,7 @@ fn cas_lru_eviction_enforces_size_cap_and_keeps_recently_used() {
             primary_key: pk,
             dep_sig: &sig,
             norm_deps: &norm_deps,
+            env_deps: &[],
             artifacts: &artifacts,
             stdout: b"",
             stderr: b"",
@@ -604,13 +606,14 @@ fn strip_cargo_subcommand_prefix_works() {
 
 #[test]
 fn default_cas_dir_respects_env_override() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var_os("FERROJET_CAS_DIR");
     let custom = if cfg!(windows) {
         r"C:\custom-fj-cas"
     } else {
         "/tmp/custom-fj-cas"
     };
-    // Safe inside single-threaded test check using a unique var value restored immediately.
     unsafe {
         std::env::set_var("FERROJET_CAS_DIR", custom);
     }
@@ -620,6 +623,64 @@ fn default_cas_dir_respects_env_override() {
         None => unsafe { std::env::remove_var("FERROJET_CAS_DIR") },
     }
     assert_eq!(got, PathBuf::from(custom));
+}
+
+#[test]
+fn response_file_expansion_normalizes_primary_key() {
+    let root = temp_dir("rsp-expand");
+    let target_a = root.join("t_a");
+    let out_a = target_a.join("debug").join("deps");
+    let target_b = root.join("t_b");
+    let out_b = target_b.join("debug").join("deps");
+    fs::create_dir_all(&out_a).unwrap();
+    fs::create_dir_all(&out_b).unwrap();
+
+    let rsp_a = root.join("a.rsp");
+    let rsp_b = root.join("b.rsp");
+    fs::write(
+        &rsp_a,
+        format!(
+            "--crate-name\ndemo\n--out-dir\n{}\n-C\nincremental={}/inc\n--emit=link\n",
+            out_a.display(),
+            target_a.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &rsp_b,
+        format!(
+            "--crate-name\ndemo\n--out-dir\n{}\n--emit=link\n",
+            out_b.display()
+        ),
+    )
+    .unwrap();
+
+    let args_a = vec![format!("@{}", rsp_a.display())];
+    let args_b = vec![format!("@{}", rsp_b.display())];
+    let ka = crate::wrapper::compute_primary_key("rustc-v1", &args_a, &target_a, &out_a).unwrap();
+    let kb = crate::wrapper::compute_primary_key("rustc-v1", &args_b, &target_b, &out_b).unwrap();
+    assert_eq!(
+        ka, kb,
+        "expanded @rsp keys should match across targets and incremental flags"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn env_dep_roundtrip_distinguishes_unset_and_empty() {
+    let raw = "# env-dep:FOO_UNSET\n# env-dep:FOO_EMPTY=\n# env-dep:FOO_VAL=a\\nb\\\\c\\t\\0\nout.rlib: src/lib.rs\n";
+    let deps = depfile::parse_env_deps(raw);
+    assert_eq!(
+        deps,
+        vec![
+            ("FOO_EMPTY".to_string(), Some(String::new())),
+            ("FOO_UNSET".to_string(), None),
+            ("FOO_VAL".to_string(), Some("a\nb\\c\t\0".to_string())),
+        ]
+    );
+    let encoded = depfile::encode_env_deps(&deps);
+    assert_eq!(depfile::decode_env_deps(&encoded), deps);
 }
 
 #[test]
@@ -708,6 +769,7 @@ fn plan_prune_supports_ttl_without_deleting() {
         primary_key: "old001",
         dep_sig: &sig,
         norm_deps: &norm_deps,
+        env_deps: &[],
         artifacts: &artifacts,
         stdout: b"",
         stderr: b"",
@@ -775,6 +837,7 @@ fn cas_strict_verify_handles_size_match_and_corruption() {
         primary_key: "sz0001",
         dep_sig: &sig,
         norm_deps: &norm_deps,
+        env_deps: &[],
         artifacts: &artifacts,
         stdout: b"",
         stderr: b"",

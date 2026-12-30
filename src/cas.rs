@@ -25,8 +25,13 @@ pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MIN_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum interval between automatic opportunistic prunes during `store_entry`.
 const AUTO_PRUNE_INTERVAL_SECS: u64 = 60;
+/// Avoid rewriting `.last_used` on every CAS hit within this window.
+const LAST_USED_TOUCH_INTERVAL_SECS: u64 = 300;
+/// Reap abandoned `.tmp-*` staging directories older than this age during pruning.
+const STALE_TMP_AGE_SECS: u64 = 60 * 60;
 const SECS_PER_DAY: u64 = 24 * 60 * 60;
 const WIN_LONG_PATH_THRESHOLD: usize = 240;
+const CACHEDIR_TAG_CONTENT: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo-ferrojet.\n";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -182,10 +187,33 @@ fn read_last_used_secs(entry_dir: &Path) -> u64 {
 }
 
 fn touch_last_used(entry_dir: &Path) {
-    let _ = fs::write(
-        entry_dir.join(".last_used"),
-        format!("{}\n", now_unix_secs()),
-    );
+    let now = now_unix_secs();
+    if now.saturating_sub(read_last_used_secs(entry_dir)) < LAST_USED_TOUCH_INTERVAL_SECS {
+        return;
+    }
+    let _ = fs::write(entry_dir.join(".last_used"), format!("{now}\n"));
+}
+
+fn ensure_cachedir_tag(cas_dir: &Path) {
+    let tag = cas_dir.join("CACHEDIR.TAG");
+    if !tag.exists() {
+        let _ = fs::write(tag, CACHEDIR_TAG_CONTENT);
+    }
+}
+
+fn env_deps_match(
+    env_deps: &[(String, Option<String>)],
+    target_root: &Path,
+    out_dir: &Path,
+) -> bool {
+    for (name, expected) in env_deps {
+        let current = std::env::var_os(name)
+            .map(|v| normalize_text_paths(&v.to_string_lossy(), target_root, out_dir));
+        if &current != expected {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -492,6 +520,16 @@ pub fn find_and_restore(
         if current_sig != dep_sig {
             continue;
         }
+        let env_deps_path = edir.join("env_deps.txt");
+        if env_deps_path.is_file() {
+            let Ok(raw_env) = fs::read_to_string(&env_deps_path) else {
+                continue;
+            };
+            let recorded_env = crate::depfile::decode_env_deps(&raw_env);
+            if !env_deps_match(&recorded_env, target_root, out_dir) {
+                continue;
+            }
+        }
         let manifest = match fs::read_to_string(edir.join("manifest.tsv")) {
             Ok(s) => s,
             Err(_) => continue,
@@ -577,6 +615,7 @@ pub struct StoreRequest<'a> {
     pub primary_key: &'a str,
     pub dep_sig: &'a str,
     pub norm_deps: &'a [String],
+    pub env_deps: &'a [(String, Option<String>)],
     pub artifacts: &'a [ArtifactSpec],
     pub stdout: &'a [u8],
     pub stderr: &'a [u8],
@@ -591,6 +630,7 @@ pub fn store_entry(req: &StoreRequest<'_>) -> io::Result<()> {
         primary_key,
         dep_sig,
         norm_deps,
+        env_deps,
         artifacts,
         stdout,
         stderr,
@@ -653,6 +693,22 @@ pub fn store_entry(req: &StoreRequest<'_>) -> io::Result<()> {
     let norm_stdout = normalize_bytes_paths(stdout, target_root, out_dir);
     let norm_stderr = normalize_bytes_paths(stderr, target_root, out_dir);
     fs::write(stage_dir.join("deps.txt"), norm_deps.join("\n"))?;
+    if !env_deps.is_empty() {
+        let norm_env: Vec<(String, Option<String>)> = env_deps
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_deref()
+                        .map(|s| normalize_text_paths(s, target_root, out_dir)),
+                )
+            })
+            .collect();
+        fs::write(
+            stage_dir.join("env_deps.txt"),
+            crate::depfile::encode_env_deps(&norm_env),
+        )?;
+    }
     fs::write(stage_dir.join("manifest.tsv"), manifest)?;
     fs::write(stage_dir.join("stdout.bin"), norm_stdout)?;
     fs::write(stage_dir.join("stderr.bin"), norm_stderr)?;
@@ -668,6 +724,7 @@ pub fn store_entry(req: &StoreRequest<'_>) -> io::Result<()> {
     if fs::rename(&stage_dir, &final_dir).is_err() {
         let _ = fs::remove_dir_all(&stage_dir);
     }
+    ensure_cachedir_tag(cas_dir);
     maybe_auto_prune(cas_dir);
     Ok(())
 }
@@ -944,6 +1001,7 @@ pub fn plan_prune(
 
     let now = now_unix_secs();
     let mut entries: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut to_remove: Vec<(PathBuf, u64)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for p in fs::read_dir(&entries_root)?.flatten() {
@@ -969,6 +1027,10 @@ pub fn plan_prune(
                 }
                 let name = sub.file_name().to_string_lossy().to_string();
                 if name.starts_with(".tmp-") {
+                    let ts = read_last_used_secs(&s_path);
+                    if now.saturating_sub(ts) > STALE_TMP_AGE_SECS {
+                        to_remove.push((s_path, 0));
+                    }
                     continue;
                 }
                 let mut sz: u64 = 0;
@@ -989,7 +1051,6 @@ pub fn plan_prune(
 
     entries.sort_by_key(|(_, ts, _)| *ts);
 
-    let mut to_remove = Vec::new();
     let mut kept = Vec::new();
     let mut remaining = total_bytes;
     let mut freed_bytes = 0u64;
@@ -1056,6 +1117,7 @@ pub fn prune_with_policy(
 /// Evict least-recently-used CAS entries when total bytes exceed `max_bytes`,
 /// pruning down to 85% of `max_bytes` to avoid thrashing on every write.
 /// Also enforces `FERROJET_MAX_AGE_DAYS` if configured. Returns `(removed_entries, freed_bytes)`.
+#[cfg(test)]
 pub fn prune_to_limit(cas_dir: &Path, max_bytes: u64) -> io::Result<(usize, u64)> {
     prune_with_policy(cas_dir, max_bytes, max_cache_age_secs())
 }
