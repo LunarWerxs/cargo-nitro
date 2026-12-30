@@ -79,10 +79,10 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let target_root = infer_target_root(&out_dir);
     let cas_dir = cas::default_cas_dir(Some(&target_root));
 
-    // Inject deterministic /Brepro on Windows MSVC targets (including host proc-macros).
+    // Inject deterministic /Brepro only on Windows MSVC targets (including host proc-macros).
     let mut final_args: Vec<String> = rustc_args.to_vec();
     let mut key_args: Vec<String> = inspected_args.to_vec();
-    if cfg!(windows) && !has_brepro(inspected_args) && wants_link(inspected_args) {
+    if is_msvc_target(inspected_args) && !has_brepro(inspected_args) && wants_link(inspected_args) {
         final_args.push("-C".to_string());
         final_args.push("link-arg=/Brepro".to_string());
         key_args.push("-C".to_string());
@@ -658,4 +658,31 @@ fn collect_outputs_and_deps(
         env_deps,
         artifacts,
     })
+}
+
+fn is_msvc_target(args: &[String]) -> bool {
+    if let Some(target) = find_flag_value(args, "--target") {
+        target.ends_with("-windows-msvc")
+    } else {
+        cfg!(all(windows, target_env = "msvc"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_msvc_target;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn brepro_only_targets_windows_msvc() {
+        assert!(!is_msvc_target(&s(&["--target", "wasm32-unknown-unknown"])));
+        assert!(!is_msvc_target(&s(&["--target=wasm32-unknown-unknown"])));
+        assert!(!is_msvc_target(&s(&["--target", "x86_64-unknown-linux-gnu"])));
+        assert!(is_msvc_target(&s(&["--target", "x86_64-pc-windows-msvc"])));
+        assert!(is_msvc_target(&s(&["--target", "aarch64-pc-windows-msvc"])));
+        assert_eq!(is_msvc_target(&[]), cfg!(all(windows, target_env = "msvc")));
+    }
 }
