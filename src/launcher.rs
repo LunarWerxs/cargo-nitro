@@ -29,11 +29,13 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
                 None => "not installed (caching runs on stable Rust)".to_string(),
             };
             println!(
-                "cargo-nitro CAS: {}\n  primary keys:      {}\n  stored entries:    {}\n  stored bytes:      {:.2} MiB\n  cc entries:        {} ({:.2} MiB)\n  thinlto cache:     {:.2} MiB\n  max cap:           {}\n  nitro-driver:   {}\n  nightly toolchain: {}",
+                "cargo-nitro CAS: {}\n  primary keys:      {}\n  stored entries:    {}\n  stored bytes:      {:.2} MiB\n  rlink entries:     {} ({:.2} MiB)\n  cc entries:        {} ({:.2} MiB)\n  thinlto cache:     {:.2} MiB\n  max cap:           {}\n  nitro-driver:   {}\n  nightly toolchain: {}",
                 dir.display(),
                 st.primary_buckets,
                 st.total_entries,
                 st.total_bytes as f64 / (1024.0 * 1024.0),
+                st.rlink_entries,
+                st.rlink_bytes as f64 / (1024.0 * 1024.0),
                 st.cc_entries,
                 st.cc_bytes as f64 / (1024.0 * 1024.0),
                 st.thinlto_bytes as f64 / (1024.0 * 1024.0),
@@ -659,6 +661,14 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
         let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         Command::new(cargo_bin)
     };
+    if use_nightly {
+        if std::env::var("CARGO_NITRO_EMBED_METADATA").as_deref() != Ok("0") {
+            cmd.arg("-Z").arg("embed-metadata");
+        }
+        if std::env::var("CARGO_NITRO_CHECKSUM_FRESHNESS").as_deref() != Ok("0") {
+            cmd.arg("-Z").arg("checksum-freshness");
+        }
+    }
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -770,6 +780,15 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
                 // rustc `verify_ich` panics when an upstream crate keeps the same interface SVH.
                 cmd.env("CARGO_INCREMENTAL", "0");
             }
+            if std::env::var("CARGO_NITRO_HINT_UNUSED").as_deref() != Ok("0") {
+                cmd.env("CARGO_NITRO_HINT_UNUSED", "1");
+            }
+            if std::env::var("CARGO_NITRO_MIR_OPT0").as_deref() != Ok("0") {
+                cmd.env("CARGO_NITRO_MIR_OPT0", "1");
+            }
+            if std::env::var("CARGO_NITRO_LINK_ONLY").as_deref() != Ok("0") {
+                cmd.env("CARGO_NITRO_LINK_ONLY", "1");
+            }
             if subcmd == "check" && std::env::var("CARGO_NITRO_STUB_CHECK").as_deref() != Ok("0") {
                 let marker = std::env::var_os("CARGO_TARGET_DIR")
                     .map(PathBuf::from)
@@ -845,6 +864,39 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
         maybe_inject_fast_linker(&mut cmd, &cargo_args, tc_opt, jobs);
     }
 
+    let show_summary = matches!(subcmd, "build" | "test" | "check" | "run")
+        && std::env::var("CARGO_NITRO_SUMMARY").as_deref() != Ok("0")
+        && !cargo_args.iter().any(|a| {
+            a == "--quiet"
+                || a == "-q"
+                || a == "--message-format=json"
+                || a.starts_with("--message-format=json")
+        });
+    let existing_stats_file = std::env::var("CARGO_NITRO_STATS_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let (stats_path, stats_offset, is_temp_stats) = if show_summary {
+        if let Some(p) = existing_stats_file {
+            let offset = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            (Some(p), offset, false)
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = std::env::temp_dir().join(format!(
+                "cargo-nitro-stats-{}-{nanos}.log",
+                std::process::id()
+            ));
+            cmd.env("CARGO_NITRO_STATS_FILE", &tmp);
+            (Some(tmp), 0, true)
+        }
+    } else {
+        (None, 0, false)
+    };
+    let start_time = std::time::Instant::now();
+
     let code = match cmd.status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
@@ -852,6 +904,42 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             1
         }
     };
+    let elapsed = start_time.elapsed();
+    if let Some(ref sp) = stats_path {
+        if let Ok(bytes) = std::fs::read(sp) {
+            let slice = if (stats_offset as usize) < bytes.len() {
+                &bytes[stats_offset as usize..]
+            } else {
+                &[]
+            };
+            let content = String::from_utf8_lossy(slice);
+            let mut hits = 0usize;
+            let mut misses = 0usize;
+            let mut link_only = 0usize;
+            let mut cc_hits = 0usize;
+            let mut cc_misses = 0usize;
+            for line in content.lines() {
+                match line.split_whitespace().next() {
+                    Some("HIT") => hits += 1,
+                    Some("MISS") => misses += 1,
+                    Some("LINK-ONLY") => link_only += 1,
+                    Some("CC-HIT") => cc_hits += 1,
+                    Some("CC-MISS") => cc_misses += 1,
+                    _ => {}
+                }
+            }
+            let total = hits + misses + link_only + cc_hits + cc_misses;
+            if total > 0 {
+                eprintln!(
+                    "cargo-nitro: {hits} HIT · {misses} MISS · {link_only} LINK-ONLY · {cc_hits} CC-HIT ({:.2}s)",
+                    elapsed.as_secs_f64()
+                );
+            }
+        }
+        if is_temp_stats {
+            let _ = std::fs::remove_file(sp);
+        }
+    }
     if code == 0
         && subcmd == "check"
         && use_custom_driver

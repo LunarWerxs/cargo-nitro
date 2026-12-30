@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use crate::cas::{self, ArtifactSpec};
 use crate::depfile;
 use crate::hash::Hasher;
+use crate::link_only;
 
 const MAX_RESPONSE_FILE_DEPTH: usize = 8;
 
@@ -131,6 +132,25 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let is_stub_check_workspace = std::env::var("CARGO_NITRO_STUB_CHECK").as_deref() == Ok("1")
         && is_metadata_only(&key_args)
         && !is_dep_crate(&key_args);
+    // Under early cutoff, attempt the cached `-Z no-link` / `-Z link-only` fast path for
+    // binary targets before falling back to a full compile.
+    if has_custom_driver
+        && std::env::var("CARGO_NITRO_EARLY_CUTOFF").as_deref() == Ok("1")
+        && std::env::var("CARGO_NITRO_LINK_ONLY").as_deref() != Ok("0")
+        && link_only::is_link_only_eligible(&key_args)
+        && !is_stub_check_workspace
+        && let Some(code) = link_only::try_link_only_build(&link_only::LinkOnlyRequest {
+            effective_rustc: &effective_rustc,
+            rustc_ver: &rustc_ver,
+            final_args: &final_args,
+            key_args: &key_args,
+            cas_dir: &cas_dir,
+            target_root: &target_root,
+            out_dir: &out_dir,
+        })
+    {
+        return code;
+    }
     // Under early cutoff, an intermediate `rlib` can be a CAS HIT even when a transitive
     // dependency's `.rlib` body changed. Linking crates (`bin`, `test`, `cdylib`) only receive
     // direct `--extern` args from Cargo, so always relink them under early cutoff to prevent

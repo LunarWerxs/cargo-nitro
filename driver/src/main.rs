@@ -77,6 +77,33 @@ fn env_on(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
 }
 
+fn env_off(name: &str) -> bool {
+    std::env::var(name).as_deref() == Ok("0")
+}
+
+fn has_z_flag(args: &[String], name: &str) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let val = if args[i] == "-Z" {
+            args.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+        } else if let Some(rest) = args[i].strip_prefix("-Z") {
+            rest
+        } else {
+            ""
+        };
+        if val == name {
+            return true;
+        }
+        if let Some(v) = val.strip_prefix(name).and_then(|r| r.strip_prefix('='))
+            && matches!(v, "yes" | "y" | "true" | "1" | "")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_dep_args(args: &[String]) -> bool {
     if env_on("CARGO_NITRO_DEP") {
         return true;
@@ -383,6 +410,7 @@ fn is_metadata_only(args: &[String]) -> bool {
 struct NitroCallbacks {
     start: Instant,
     is_dep: bool,
+    hint_unused: bool,
     items_only: bool,
     log: bool,
     stub_src_dir: Option<PathBuf>,
@@ -393,8 +421,7 @@ struct NitroCallbacks {
 
 impl Callbacks for NitroCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
-        if config.opts.optimize == OptLevel::No && env_on("CARGO_NITRO_HINT_UNUSED") && self.is_dep
-        {
+        if config.opts.optimize == OptLevel::No && self.hint_unused && self.is_dep {
             config.opts.unstable_opts.hint_mostly_unused = true;
         }
         let early_cutoff = EARLY_CUTOFF_ACTIVE.load(Ordering::Relaxed);
@@ -452,6 +479,9 @@ fn main() -> std::process::ExitCode {
         a == "-vV" || a == "-V" || a == "--version" || a == "--print" || a.starts_with("--print=")
     });
 
+    let is_link_only = has_z_flag(&args, "link-only");
+    let is_no_link = has_z_flag(&args, "no-link");
+
     let is_dep = !is_probe && is_dep_args(&args);
     IS_DEP_CRATE.store(is_dep, Ordering::Relaxed);
 
@@ -459,12 +489,26 @@ fn main() -> std::process::ExitCode {
     let skip_dep_bck = lazy && is_dep && !env_on("CARGO_NITRO_STRICT_BORROWCK");
     SKIP_DEP_BORROWCK.store(skip_dep_bck, Ordering::Relaxed);
 
-    if !is_probe
-        && env_on("CARGO_NITRO_HINT_UNUSED")
+    let lazy_dev = lazy && !has_lto(&args) && is_debug_no_lto(&args) && !is_link_only;
+
+    let hint_unused = !is_probe
+        && !is_link_only
         && is_dep
-        && !has_flag(&args, "hint-mostly-unused")
-    {
+        && (env_on("CARGO_NITRO_HINT_UNUSED") || (lazy_dev && !env_off("CARGO_NITRO_HINT_UNUSED")));
+    if hint_unused && !has_flag(&args, "hint-mostly-unused") {
         args.push("-Zhint-mostly-unused".to_string());
+    }
+
+    if lazy_dev && !env_off("CARGO_NITRO_MIR_OPT0") && !has_flag(&args, "mir-opt-level") {
+        args.push("-Zmir-opt-level=0".to_string());
+    }
+
+    if !is_probe
+        && !is_link_only
+        && env_on("CARGO_NITRO_CACHE_PROC_MACROS")
+        && !has_flag(&args, "cache-proc-macros")
+    {
+        args.push("-Zcache-proc-macros=yes".to_string());
     }
 
     let force_opt0 = !is_probe && env_on("CARGO_NITRO_FORCE_OPT0") && !has_lto(&args);
@@ -473,6 +517,8 @@ fn main() -> std::process::ExitCode {
     }
 
     // Route non-LTO debug builds to Cranelift, keeping LLVM for any crate with global_asm!/naked_asm!.
+    // During `-Z link-only`, there is no source `.rs` to scan, so skip `find_unsupported_cranelift_asm`.
+    // During `-Z no-link`, Cranelift works normally.
     if !is_probe
         && env_on("CARGO_NITRO_CRANELIFT")
         && !has_lto(&args)
@@ -480,7 +526,9 @@ fn main() -> std::process::ExitCode {
         && !has_flag(&args, "codegen-backend")
     {
         let strict_scan = std::env::var("CARGO_NITRO_STRICT_ASM_SCAN").as_deref() != Ok("0");
-        if let Some(hit) = find_unsupported_cranelift_asm(&args, strict_scan) {
+        if is_link_only {
+            args.push("-Zcodegen-backend=cranelift".to_string());
+        } else if let Some(hit) = find_unsupported_cranelift_asm(&args, strict_scan) {
             if env_on("CARGO_NITRO_LOG_LLVM") {
                 eprintln!(
                     "[nitro-driver] LLVM_FALLBACK crate={} file={hit}",
@@ -501,8 +549,12 @@ fn main() -> std::process::ExitCode {
         args.push(format!("-Zthreads={n}"));
     }
 
-    let stub_check_enabled =
-        !is_probe && env_on("CARGO_NITRO_STUB_CHECK") && !is_dep && is_metadata_only(&args);
+    let stub_check_enabled = !is_probe
+        && !is_link_only
+        && !is_no_link
+        && env_on("CARGO_NITRO_STUB_CHECK")
+        && !is_dep
+        && is_metadata_only(&args);
     let stub_src_dir = if stub_check_enabled {
         args.iter()
             .find(|a| a.ends_with(".rs") && std::path::Path::new(a.as_str()).is_file())
@@ -531,6 +583,8 @@ fn main() -> std::process::ExitCode {
     // Interface-only SVH early cutoff for debug workspace `rlib`/`lib` crates.
     let mut svh_sidecar: Option<PathBuf> = None;
     let try_early_cutoff = !is_probe
+        && !is_link_only
+        && !is_no_link
         && env_on("CARGO_NITRO_EARLY_CUTOFF")
         && !is_dep
         && !has_lto(&args)
@@ -570,6 +624,7 @@ fn main() -> std::process::ExitCode {
     let mut callbacks = NitroCallbacks {
         start,
         is_dep,
+        hint_unused,
         items_only: !is_probe && env_on("CARGO_NITRO_ITEMS_ONLY"),
         log: log_enabled,
         stub_src_dir,

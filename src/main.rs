@@ -3,6 +3,7 @@ mod cc_wrapper;
 mod depfile;
 mod hash;
 mod launcher;
+mod link_only;
 mod wrapper;
 
 #[cfg(test)]

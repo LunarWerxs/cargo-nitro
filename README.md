@@ -145,8 +145,15 @@ Flags: `--stable`, `--fast-cold`, `--fast-release`, `--lazy`, `--cranelift`, `--
 | `CARGO_NITRO_LTO_O0` | `0` | Set to `1` to pass `/opt:lldlto=0` / `--lto-O0` when linking helper binaries under `--fast-release` |
 | `CARGO_NITRO_CC_CACHE` | `1` | Set to `0` to disable automatic C/C++ `build.rs` (`cc-rs`) caching |
 | `CARGO_NITRO_EARLY_CUTOFF` | `1` (driver) | Set to `0` to disable interface-only SVH early cutoff on debug workspace `rlib` crates |
+| `CARGO_NITRO_LINK_ONLY` | `1` (driver) | Set to `0` to disable cached `-Z no-link` / `-Z link-only` binary fast path under early cutoff |
+| `CARGO_NITRO_HINT_UNUSED` | `1` (driver) | Set to `0` to disable `-Zhint-mostly-unused` on external dependencies in dev builds |
+| `CARGO_NITRO_MIR_OPT0` | `1` (driver) | Set to `0` to disable `-Zmir-opt-level=0` in dev builds |
+| `CARGO_NITRO_EMBED_METADATA` | `1` (nightly) | Set to `0` to stop passing Cargo `-Z embed-metadata` on nightly |
+| `CARGO_NITRO_CHECKSUM_FRESHNESS` | `1` (nightly) | Set to `0` to stop passing Cargo `-Z checksum-freshness` on nightly |
+| `CARGO_NITRO_CACHE_PROC_MACROS` | `0` | Set to `1` to opt into `-Zcache-proc-macros=yes` |
+| `CARGO_NITRO_SUMMARY` | `1` | Set to `0` to hide the compact 1-line build summary on stderr |
 | `CARGO_NITRO_STUB_CHECK` | `1` (driver) | Set to `0` to disable sibling concrete body stubbing during `cargo nitro check` |
-| `CARGO_NITRO_STATS_FILE` | unset | Append `HIT`/`MISS`/`CC-HIT`/`CC-MISS <name>` lines to a file |
+| `CARGO_NITRO_STATS_FILE` | unset | Append `HIT`/`MISS`/`LINK-ONLY`/`CC-HIT`/`CC-MISS <name>` lines to a file |
 | `CARGO_NITRO_WINDOWS_TRIMMED` | unset | Optional path to a trimmed `windows 0.62.2` crate directory |
 
 </details>

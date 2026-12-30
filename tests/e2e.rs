@@ -791,3 +791,142 @@ fn e2e_stub_check_catches_edited_file_error_and_stubs_siblings() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn e2e_link_only_fast_path_on_upstream_body_edit() {
+    let driver_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("driver")
+        .join("target")
+        .join("release")
+        .join(if cfg!(windows) {
+            "nitro-driver.exe"
+        } else {
+            "nitro-driver"
+        });
+    if !driver_path.is_file() {
+        eprintln!(
+            "skipping link-only e2e: driver not built at {}",
+            driver_path.display()
+        );
+        return;
+    }
+
+    let root = temp_dir("link-only");
+    let cas_dir = root.join("cas");
+    let tdir = root.join("target");
+    let ws = root.join("ws");
+
+    fs::create_dir_all(ws.join("lib_a").join("src")).unwrap();
+    fs::create_dir_all(ws.join("lib_b").join("src")).unwrap();
+    fs::create_dir_all(ws.join("app_bin").join("src")).unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"lib_a\", \"lib_b\", \"app_bin\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_a").join("Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_a").join("src").join("lib.rs"),
+        "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n\n\
+         #[inline]\n\
+         pub fn inl(x: i32) -> i32 { x * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_b").join("Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_b").join("src").join("lib.rs"),
+        "pub fn run(x: i32) -> i32 { lib_a::compute(x) + lib_a::inl(x) }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_bin").join("Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib_b = { path = \"../lib_b\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_bin").join("src").join("main.rs"),
+        "fn main() { println!(\"{}\", lib_b::run(10)); }\n",
+    )
+    .unwrap();
+
+    let wrapper = bin_path();
+    let run_build = || {
+        let out = std::process::Command::new(&wrapper)
+            .current_dir(&ws)
+            .args([
+                "build",
+                "--workspace",
+                "--fast-cold",
+                "--driver",
+                &driver_path.to_string_lossy(),
+            ])
+            .env("CARGO_TARGET_DIR", &tdir)
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_EARLY_CUTOFF", "1")
+            .env("CARGO_NITRO_LINK_ONLY", "1")
+            .env("CARGO_NITRO_LOG", "1")
+            .output()
+            .unwrap();
+        let stdout_val = if out.status.success() {
+            let bin = tdir.join("debug").join(if cfg!(windows) {
+                "app_bin.exe"
+            } else {
+                "app_bin"
+            });
+            let r = std::process::Command::new(bin).output().unwrap();
+            assert!(r.status.success());
+            String::from_utf8_lossy(&r.stdout).trim().to_string()
+        } else {
+            String::new()
+        };
+        (
+            out.status.success(),
+            stdout_val,
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    // 1. Cold build populates CAS + rlink cache: compute(10)=11, inl(10)=20 -> 31.
+    let (ok1, v1, log1) = run_build();
+    assert!(ok1, "cold build failed:\n{log1}");
+    assert_eq!(v1, "31");
+    assert!(log1.contains("MISS lib_a"), "log1:\n{log1}");
+    assert!(log1.contains("MISS lib_b"), "log1:\n{log1}");
+
+    // 2. Edit concrete function body in lib_a -> MISS lib_a, HIT lib_b, LINK-ONLY app_bin -> 41.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(
+        ws.join("lib_a").join("src").join("lib.rs"),
+        "pub fn compute(x: i32) -> i32 {\n    let bonus = 10;\n    let tmp = x + 1;\n    tmp + bonus\n}\n\n\
+         #[inline]\n\
+         pub fn inl(x: i32) -> i32 { x * 2 }\n",
+    )
+    .unwrap();
+    let (ok2, v2, log2) = run_build();
+    assert!(ok2, "body-edit rebuild failed:\n{log2}");
+    assert_eq!(v2, "41", "wrong output on body edit:\n{log2}");
+    assert!(log2.contains("MISS lib_a"), "expected MISS lib_a:\n{log2}");
+    assert!(
+        log2.contains("HIT  lib_b"),
+        "expected HIT lib_b on body edit:\n{log2}"
+    );
+    assert!(
+        log2.contains("LINK-ONLY app_bin"),
+        "expected LINK-ONLY app_bin on body edit:\n{log2}"
+    );
+    assert!(
+        !log2.contains("E0460"),
+        "must not emit E0460 mismatch:\n{log2}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
