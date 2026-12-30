@@ -1,4 +1,4 @@
-//! `RUSTC_WRAPPER` implementation for FerroJet.
+//! `RUSTC_WRAPPER` implementation for Cargo Nitro.
 //! Soundly caches ALL crate types (`rlib`, `proc-macro`, `bin`, `cdylib`, `dylib`, `staticlib`)
 //! using full SHA-256 content hashes of args, env, `--extern` inputs, `OUT_DIR`, and `.d` depfiles.
 
@@ -52,7 +52,7 @@ fn expand_response_files_inner(args: &[String], depth: usize, out: &mut Vec<Stri
 
 pub fn run_wrapper(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln!("cargo-ferrojet --wrapper: missing rustc command");
+        eprintln!("cargo-nitro --wrapper: missing rustc command");
         return 2;
     }
     let rustc = &args[0];
@@ -60,13 +60,14 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let expanded_args = expand_response_files(rustc_args);
     let inspected_args: &[String] = &expanded_args;
 
-    if std::env::var("FERROJET_DISABLE").as_deref() == Ok("1") || should_passthrough(inspected_args)
+    if std::env::var("CARGO_NITRO_DISABLE").as_deref() == Ok("1")
+        || should_passthrough(inspected_args)
     {
         return exec_passthrough(rustc, rustc_args);
     }
 
-    // Optional chaining into ferrojet-driver or a custom rustc driver.
-    let custom_driver = std::env::var("FERROJET_DRIVER")
+    // Optional chaining into nitro-driver or a custom rustc driver.
+    let custom_driver = std::env::var("CARGO_NITRO_DRIVER")
         .ok()
         .filter(|s| !s.trim().is_empty());
     let has_custom_driver = custom_driver.is_some();
@@ -90,13 +91,13 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     }
 
     // Tiered --fast-release mode: hot crates get ThinLTO + lld cache; cold deps get native code (-Os, no LTO).
-    if std::env::var("FERROJET_FAST_RELEASE").as_deref() == Ok("1") {
-        let thinlto_dir = std::env::var("FERROJET_THINLTO_CACHE_DIR")
+    if std::env::var("CARGO_NITRO_FAST_RELEASE").as_deref() == Ok("1") {
+        let thinlto_dir = std::env::var("CARGO_NITRO_THINLTO_CACHE_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let hot_list = std::env::var("FERROJET_HOT_CRATES").unwrap_or_default();
-        let cold_opt = std::env::var("FERROJET_COLD_OPT").unwrap_or_else(|_| "s".to_string());
-        let lto_o0 = std::env::var("FERROJET_LTO_O0").as_deref() == Ok("1");
+        let hot_list = std::env::var("CARGO_NITRO_HOT_CRATES").unwrap_or_default();
+        let cold_opt = std::env::var("CARGO_NITRO_COLD_OPT").unwrap_or_else(|_| "s".to_string());
+        let lto_o0 = std::env::var("CARGO_NITRO_LTO_O0").as_deref() == Ok("1");
         apply_fast_release_tiering(
             &mut final_args,
             &mut key_args,
@@ -108,7 +109,7 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         );
     }
 
-    let rustc_ver = match std::env::var("FERROJET_RUSTC_VER_HASH")
+    let rustc_ver = match std::env::var("CARGO_NITRO_RUSTC_VER_HASH")
         .ok()
         .filter(|s| cas::is_sha256_hex(s))
     {
@@ -127,7 +128,7 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let norm_fn = |p: &str| cas::norm_path(p, &target_root, &out_dir);
     let rewrite_paths = |raw: &str| cas::rewrite_text_paths(raw, &target_root, &out_dir);
 
-    let is_stub_check_workspace = std::env::var("FERROJET_STUB_CHECK").as_deref() == Ok("1")
+    let is_stub_check_workspace = std::env::var("CARGO_NITRO_STUB_CHECK").as_deref() == Ok("1")
         && is_metadata_only(&key_args)
         && !is_dep_crate(&key_args);
     // Under early cutoff, an intermediate `rlib` can be a CAS HIT even when a transitive
@@ -135,7 +136,8 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     // direct `--extern` args from Cargo, so always relink them under early cutoff to prevent
     // shipping a stale transitive function body.
     let skip_cas_lookup = is_stub_check_workspace
-        || (wants_link(&key_args) && std::env::var("FERROJET_EARLY_CUTOFF").as_deref() == Ok("1"));
+        || (wants_link(&key_args)
+            && std::env::var("CARGO_NITRO_EARLY_CUTOFF").as_deref() == Ok("1"));
 
     // Fast path: check CAS for an entry whose entire recorded `.d` input graph matches byte-for-byte.
     if !skip_cas_lookup
@@ -150,9 +152,9 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     {
         let _ = io::stdout().write_all(&stdout);
         let _ = io::stderr().write_all(&stderr);
-        if std::env::var("FERROJET_LOG").as_deref() == Ok("1") {
+        if std::env::var("CARGO_NITRO_LOG").as_deref() == Ok("1") {
             let krate = find_flag_value(&key_args, "--crate-name").unwrap_or("?");
-            eprintln!("[cargo-ferrojet] HIT  {krate}");
+            eprintln!("[cargo-nitro] HIT  {krate}");
         }
         record_stat("HIT", &key_args);
         return 0;
@@ -165,16 +167,16 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     cmd.args(&final_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Metadata-only checks (e.g. `cargo ferrojet check`) perform no codegen; skip recursive
-    // `global_asm!`/`naked_asm!` filesystem scans inside `ferrojet-driver`.
+    // Metadata-only checks (e.g. `cargo nitro check`) perform no codegen; skip recursive
+    // `global_asm!`/`naked_asm!` filesystem scans inside `nitro-driver`.
     if has_custom_driver && is_metadata_only(&key_args) {
-        cmd.env_remove("FERROJET_CRANELIFT");
-        cmd.env_remove("FERROJET_FORCE_OPT0");
+        cmd.env_remove("CARGO_NITRO_CRANELIFT");
+        cmd.env_remove("CARGO_NITRO_FORCE_OPT0");
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("cargo-ferrojet: failed to spawn {effective_rustc}: {e}");
+            eprintln!("cargo-nitro: failed to spawn {effective_rustc}: {e}");
             return 1;
         }
     };
@@ -224,7 +226,7 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let status = match child.wait() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("cargo-ferrojet: failed waiting for {effective_rustc}: {e}");
+            eprintln!("cargo-nitro: failed waiting for {effective_rustc}: {e}");
             return 1;
         }
     };
@@ -256,10 +258,10 @@ pub fn run_wrapper(args: &[String]) -> i32 {
             target_root: &target_root,
             out_dir: &out_dir,
         });
-        if std::env::var("FERROJET_LOG").as_deref() == Ok("1") {
+        if std::env::var("CARGO_NITRO_LOG").as_deref() == Ok("1") {
             let krate = find_flag_value(&key_args, "--crate-name").unwrap_or("?");
             eprintln!(
-                "[cargo-ferrojet] MISS {krate} ({} deps, {} outputs)",
+                "[cargo-nitro] MISS {krate} ({} deps, {} outputs)",
                 collected.deps.len(),
                 collected.artifacts.len()
             );
@@ -370,7 +372,7 @@ fn exec_passthrough(rustc: &str, args: &[String]) -> i32 {
     match Command::new(rustc).args(args).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("cargo-ferrojet: failed to run {rustc}: {e}");
+            eprintln!("cargo-nitro: failed to run {rustc}: {e}");
             1
         }
     }
@@ -443,7 +445,7 @@ fn strip_profile_and_triple(profile_dir: &Path) -> PathBuf {
 }
 
 fn record_stat(kind: &str, args: &[String]) {
-    if let Ok(path) = std::env::var("FERROJET_STATS_FILE")
+    if let Ok(path) = std::env::var("CARGO_NITRO_STATS_FILE")
         && !path.trim().is_empty()
     {
         let krate = find_flag_value(args, "--crate-name").unwrap_or("?");
@@ -468,7 +470,7 @@ pub(crate) fn compute_primary_key(
     out_dir: &Path,
 ) -> io::Result<String> {
     let mut h = Hasher::new();
-    h.update_str("ferrojet-v2");
+    h.update_str("cargo-nitro-v2");
     h.update_str(rustc_ver);
 
     let expanded = expand_response_files(args);
@@ -500,14 +502,14 @@ pub(crate) fn compute_primary_key(
                 h.update_str(name);
                 let p = Path::new(path_str);
                 // When early cutoff is enabled and we are not linking, prefer the interface-only
-                // `.fj-svh` sidecar emitted by `ferrojet-driver` so body-only edits hit CAS downstream.
+                // `.nitro-svh` sidecar emitted by `nitro-driver` so body-only edits hit CAS downstream.
                 let use_early_cutoff =
-                    !is_linking && std::env::var("FERROJET_EARLY_CUTOFF").as_deref() == Ok("1");
+                    !is_linking && std::env::var("CARGO_NITRO_EARLY_CUTOFF").as_deref() == Ok("1");
                 // Cargo pipelining passes `.rmeta` during cold builds and `.rlib` during warm
                 // builds (once both are restored). Non-linking rlib/lib crates only read `.rmeta`,
                 // so normalize to the sibling `.rmeta` when available to avoid pipelining misses.
-                let hash_path = if use_early_cutoff && p.with_extension("fj-svh").is_file() {
-                    p.with_extension("fj-svh")
+                let hash_path = if use_early_cutoff && p.with_extension("nitro-svh").is_file() {
+                    p.with_extension("nitro-svh")
                 } else if !is_linking
                     && p.extension().is_some_and(|e| e == "rlib")
                     && p.with_extension("rmeta").is_file()
@@ -550,7 +552,7 @@ pub(crate) fn compute_primary_key(
             || key == "PROFILE"
             || key == "TARGET"
             || key == "HOST"
-            || key == "FERROJET_EARLY_CUTOFF"
+            || key == "CARGO_NITRO_EARLY_CUTOFF"
         {
             env_map.insert(key, cas::norm_path(&v, target_root, out_dir));
         }
@@ -788,7 +790,7 @@ fn is_valid_opt_level(v: &str) -> bool {
 
 /// Apply Databend/Rattle-inspired tiered `--fast-release` optimization flags.
 /// - Cold third-party dependencies: `-C opt-level=<cold_opt>` (default `s`), `embed-bitcode=no`, no LTO.
-/// - Hot crates (workspace + `FERROJET_HOT_CRATES`): keep `opt-level=3`, use `linker-plugin-lto`
+/// - Hot crates (workspace + `CARGO_NITRO_HOT_CRATES`): keep `opt-level=3`, use `linker-plugin-lto`
 ///   with `lld`'s ThinLTO cache when `thinlto_dir` is provided (else `-C lto=thin`).
 /// - Cache dir paths are intentionally omitted from `key_args` so moving CAS doesn't cause misses.
 pub(crate) fn apply_fast_release_tiering(

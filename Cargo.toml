@@ -1,10 +1,10 @@
 [package]
-name = "cargo-ferrojet"
+name = "cargo-nitro"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Drop-in Rust build accelerator: zero-dependency SHA-256 build cache + Cranelift dev mode with automatic LLVM fallback"
-repository = "https://github.com/LunarWerxs/FerroJet"
+repository = "https://github.com/LunarWerxs/cargo-nitro"
 readme = "README.md"
 keywords = ["cargo", "build", "cache", "cranelift", "compiler"]
 categories = ["development-tools::build-utils", "development-tools::cargo-plugins"]

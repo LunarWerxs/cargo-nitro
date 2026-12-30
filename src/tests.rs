@@ -12,7 +12,7 @@ fn temp_dir(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let d = std::env::temp_dir().join(format!(
-        "ferrojet-test-{name}-{}-{nanos}",
+        "cargo-nitro-test-{name}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&d).unwrap();
@@ -591,7 +591,7 @@ fn cas_lru_eviction_enforces_size_cap_and_keeps_recently_used() {
 
 #[test]
 fn strip_cargo_subcommand_prefix_works() {
-    let with_prefix = vec!["ferrojet".to_string(), "status".to_string()];
+    let with_prefix = vec!["nitro".to_string(), "status".to_string()];
     assert_eq!(
         crate::strip_cargo_subcommand_prefix(&with_prefix),
         &["status".to_string()]
@@ -608,19 +608,19 @@ fn strip_cargo_subcommand_prefix_works() {
 fn default_cas_dir_respects_env_override() {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var_os("FERROJET_CAS_DIR");
+    let prev = std::env::var_os("CARGO_NITRO_CAS_DIR");
     let custom = if cfg!(windows) {
         r"C:\custom-fj-cas"
     } else {
         "/tmp/custom-fj-cas"
     };
     unsafe {
-        std::env::set_var("FERROJET_CAS_DIR", custom);
+        std::env::set_var("CARGO_NITRO_CAS_DIR", custom);
     }
     let got = cas::default_cas_dir(None);
     match prev {
-        Some(v) => unsafe { std::env::set_var("FERROJET_CAS_DIR", v) },
-        None => unsafe { std::env::remove_var("FERROJET_CAS_DIR") },
+        Some(v) => unsafe { std::env::set_var("CARGO_NITRO_CAS_DIR", v) },
+        None => unsafe { std::env::remove_var("CARGO_NITRO_CAS_DIR") },
     }
     assert_eq!(got, PathBuf::from(custom));
 }
@@ -846,7 +846,7 @@ fn cas_strict_verify_handles_size_match_and_corruption() {
     })
     .unwrap();
 
-    // Truncating stored blob must fail size check even without FERROJET_STRICT_VERIFY=1.
+    // Truncating stored blob must fail size check even without CARGO_NITRO_STRICT_VERIFY=1.
     let blob = cas::primary_dir(&cas_dir, "sz0001")
         .join(&sig)
         .join("art")

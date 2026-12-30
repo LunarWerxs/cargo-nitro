@@ -318,14 +318,14 @@ fn exec_passthrough(compiler: &str, args: &[String]) -> i32 {
     match Command::new(compiler).args(args).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("cargo-ferrojet: failed to run {compiler}: {e}");
+            eprintln!("cargo-nitro: failed to run {compiler}: {e}");
             1
         }
     }
 }
 
 fn record_cc_stat(kind: &str, src: &Path) {
-    if let Ok(path) = std::env::var("FERROJET_STATS_FILE")
+    if let Ok(path) = std::env::var("CARGO_NITRO_STATS_FILE")
         && !path.trim().is_empty()
     {
         let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("?");
@@ -337,22 +337,22 @@ fn record_cc_stat(kind: &str, src: &Path) {
 
 pub fn run_cc_wrapper(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln!("cargo-ferrojet --cc-wrapper: missing compiler command");
+        eprintln!("cargo-nitro --cc-wrapper: missing compiler command");
         return 2;
     }
     let compiler = &args[0];
     let cc_args = &args[1..];
 
-    if std::env::var("FERROJET_DISABLE").as_deref() == Ok("1")
-        || std::env::var("FERROJET_CC_CACHE").as_deref() == Ok("0")
+    if std::env::var("CARGO_NITRO_DISABLE").as_deref() == Ok("1")
+        || std::env::var("CARGO_NITRO_CC_CACHE").as_deref() == Ok("0")
     {
         return exec_passthrough(compiler, cc_args);
     }
 
-    let log_on = std::env::var("FERROJET_LOG").as_deref() == Ok("1");
+    let log_on = std::env::var("CARGO_NITRO_LOG").as_deref() == Ok("1");
     let Some(parsed) = parse_cc_invocation(compiler, cc_args) else {
         if log_on {
-            eprintln!("[cargo-ferrojet] CC-PASS {compiler} (unparsed or non-cacheable flags)");
+            eprintln!("[cargo-nitro] CC-PASS {compiler} (unparsed or non-cacheable flags)");
         }
         return exec_passthrough(compiler, cc_args);
     };
@@ -370,7 +370,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
         Ok(o) => {
             if log_on {
                 eprintln!(
-                    "[cargo-ferrojet] CC-PASS {compiler} (preprocessor exit {})",
+                    "[cargo-nitro] CC-PASS {compiler} (preprocessor exit {})",
                     o.status.code().unwrap_or(-1)
                 );
             }
@@ -378,7 +378,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
         }
         Err(e) => {
             if log_on {
-                eprintln!("[cargo-ferrojet] CC-PASS {compiler} (preprocessor spawn error: {e})");
+                eprintln!("[cargo-nitro] CC-PASS {compiler} (preprocessor spawn error: {e})");
             }
             return exec_passthrough(compiler, cc_args);
         }
@@ -390,7 +390,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
     let cas_dir = cas::default_cas_dir(target_hint.as_deref());
 
     let mut h = Hasher::new();
-    h.update_str("ferrojet-cc-v1");
+    h.update_str("cargo-nitro-cc-v1");
     h.update_str(&compiler_identity(compiler));
     for a in &parsed.key_args {
         let norm = normalize_cc_text(a.as_bytes());
@@ -417,7 +417,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
         }
         let _ = fs::write(edir.join(".last_used"), format!("{}\n", now_unix_secs()));
         if log_on {
-            eprintln!("[cargo-ferrojet] CC-HIT  {src_label}");
+            eprintln!("[cargo-nitro] CC-HIT  {src_label}");
         }
         record_cc_stat("CC-HIT", &parsed.source);
         return 0;
@@ -427,7 +427,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
     let out = match Command::new(compiler).args(cc_args).output() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("cargo-ferrojet: failed to run {compiler}: {e}");
+            eprintln!("cargo-nitro: failed to run {compiler}: {e}");
             return 1;
         }
     };
@@ -463,7 +463,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
             let _ = fs::remove_dir_all(&stage);
         }
         if log_on {
-            eprintln!("[cargo-ferrojet] CC-MISS {src_label}");
+            eprintln!("[cargo-nitro] CC-MISS {src_label}");
         }
         record_cc_stat("CC-MISS", &parsed.source);
     }

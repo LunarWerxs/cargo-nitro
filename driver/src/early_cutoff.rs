@@ -771,7 +771,7 @@ pub fn compute_interface_svh(args: &[String]) -> Option<(u64, u64)> {
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut h = Sha256::new();
-    h.update_str("ferrojet-svh-v1");
+    h.update_str("cargo-nitro-svh-v1");
 
     // Hash relevant compiler flags (excluding incremental dir).
     let mut i = 0;
@@ -784,8 +784,8 @@ pub fn compute_interface_svh(args: &[String]) -> Option<(u64, u64)> {
             if let Some((name, path_str)) = val.split_once('=') {
                 h.update_str(name);
                 let p = Path::new(path_str);
-                let dep_path = if p.with_extension("fj-svh").is_file() {
-                    p.with_extension("fj-svh")
+                let dep_path = if p.with_extension("nitro-svh").is_file() {
+                    p.with_extension("nitro-svh")
                 } else if p.with_extension("rmeta").is_file() {
                     p.with_extension("rmeta")
                 } else {

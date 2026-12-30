@@ -1,30 +1,30 @@
-//! `ferrojet-driver`: Optional CPU-only nightly `rustc` driver for FerroJet.
+//! `nitro-driver`: Optional CPU-only nightly `rustc` driver for Cargo Nitro.
 //!
 //! Capabilities (all opt-in via env vars, safe by default):
-//! - `FERROJET_LAZY=1`:
+//! - `CARGO_NITRO_LAZY=1`:
 //!   * Skips redundant `mir_borrowck` on already-verified third-party crates.io dependencies
 //!     (detected via `--cap-lints allow`), while preserving consts/statics/anon-consts and
 //!     opaque return types (`async fn` / `-> impl Trait`).
 //!   * First-party workspace crates ALWAYS run full real borrow checking.
-//!   * Set `FERROJET_STRICT_BORROWCK=1` to keep borrow checking on dependencies too.
-//! - `FERROJET_CRANELIFT=1`:
+//!   * Set `CARGO_NITRO_STRICT_BORROWCK=1` to keep borrow checking on dependencies too.
+//! - `CARGO_NITRO_CRANELIFT=1`:
 //!   * On unoptimized debug builds (`opt-level=0`, no LTO), routes codegen to Cranelift
 //!     (`-Zcodegen-backend=cranelift`) while automatically keeping LLVM for any crate
 //!     whose `src/` or `OUT_DIR` uses `global_asm!` or `naked_asm!`.
-//! - `FERROJET_FORCE_OPT0=1`:
+//! - `CARGO_NITRO_FORCE_OPT0=1`:
 //!   * Forces `opt-level=0` (and `debuginfo=0` on deps) on non-LTO dev builds.
-//! - `FERROJET_THREADS=N`:
+//! - `CARGO_NITRO_THREADS=N`:
 //!   * Enables parallel rustc frontend (`-Zthreads=N`).
-//! - `FERROJET_ITEMS_ONLY=1`:
+//! - `CARGO_NITRO_ITEMS_ONLY=1`:
 //!   * Stops right after item/type analysis for ultra-fast signature/type checking.
-//! - `FERROJET_EARLY_CUTOFF=1`:
+//! - `CARGO_NITRO_EARLY_CUTOFF=1`:
 //!   * Computes an interface-only SVH for eligible debug non-proc-macro `rlib`/`lib` crates,
 //!     disables `metadata_crate_hash` and `inline_mir`, overrides `crate_hash`, and writes
-//!     `lib<crate><extra>.fj-svh` so downstream crates skip recompilation on body-only edits.
-//! - `FERROJET_STUB_CHECK=1`:
+//!     `lib<crate><extra>.nitro-svh` so downstream crates skip recompilation on body-only edits.
+//! - `CARGO_NITRO_STUB_CHECK=1`:
 //!   * During metadata-only `check` on workspace crates, installs `StubbingFileLoader` to
 //!     stub unchanged sibling `.rs` concrete function bodies to `{ loop {} }` in RAM.
-//! - `FERROJET_LOG=1` / `FERROJET_LOG_LLVM=1`:
+//! - `CARGO_NITRO_LOG=1` / `CARGO_NITRO_LOG_LLVM=1`:
 //!   * Logs per-crate timing, skipped dep borrowck count, stubbed file count, and LLVM fallbacks to stderr.
 
 #![feature(rustc_private)]
@@ -78,7 +78,7 @@ fn env_on(name: &str) -> bool {
 }
 
 fn is_dep_args(args: &[String]) -> bool {
-    if env_on("FERROJET_DEP") {
+    if env_on("CARGO_NITRO_DEP") {
         return true;
     }
     let mut i = 0;
@@ -277,7 +277,7 @@ fn apply_force_opt0(args: &mut Vec<String>, is_dep: bool) {
     }
 }
 
-fn ferrojet_mir_borrowck<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> BorrowckRet<'tcx> {
+fn nitro_mir_borrowck<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> BorrowckRet<'tcx> {
     if SKIP_DEP_BORROWCK.load(Ordering::Relaxed) {
         // Fast skip only for external dependency crates when body has no const/static eval
         // or opaque return type (`async fn` / `-> impl Trait`) that feeds into item types.
@@ -301,7 +301,7 @@ fn ferrojet_mir_borrowck<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Borrowc
     orig(tcx, def_id)
 }
 
-fn ferrojet_crate_hash(_tcx: TyCtxt<'_>, _cnum: LocalCrate) -> Svh {
+fn nitro_crate_hash(_tcx: TyCtxt<'_>, _cnum: LocalCrate) -> Svh {
     let lo = OVERRIDE_SVH_LO.load(Ordering::Relaxed);
     let hi = OVERRIDE_SVH_HI.load(Ordering::Relaxed);
     Svh::new(Fingerprint::new(lo, hi))
@@ -311,10 +311,10 @@ fn override_queries(_session: &rustc_session::Session, providers: &mut Providers
     if SKIP_DEP_BORROWCK.load(Ordering::Relaxed) {
         let orig = providers.queries.mir_borrowck;
         let _ = ORIG_MIR_BORROWCK.set(orig as usize);
-        providers.queries.mir_borrowck = ferrojet_mir_borrowck;
+        providers.queries.mir_borrowck = nitro_mir_borrowck;
     }
     if EARLY_CUTOFF_ACTIVE.load(Ordering::Relaxed) {
-        providers.queries.crate_hash = ferrojet_crate_hash;
+        providers.queries.crate_hash = nitro_crate_hash;
     }
 }
 
@@ -380,7 +380,7 @@ fn is_metadata_only(args: &[String]) -> bool {
     saw_emit && has_metadata && !has_codegen
 }
 
-struct FerroJetCallbacks {
+struct NitroCallbacks {
     start: Instant,
     is_dep: bool,
     items_only: bool,
@@ -391,9 +391,10 @@ struct FerroJetCallbacks {
     stubbed_count: Arc<AtomicUsize>,
 }
 
-impl Callbacks for FerroJetCallbacks {
+impl Callbacks for NitroCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
-        if config.opts.optimize == OptLevel::No && env_on("FERROJET_HINT_UNUSED") && self.is_dep {
+        if config.opts.optimize == OptLevel::No && env_on("CARGO_NITRO_HINT_UNUSED") && self.is_dep
+        {
             config.opts.unstable_opts.hint_mostly_unused = true;
         }
         let early_cutoff = EARLY_CUTOFF_ACTIVE.load(Ordering::Relaxed);
@@ -427,7 +428,7 @@ impl Callbacks for FerroJetCallbacks {
                 "0"
             };
             eprintln!(
-                "[ferrojet-driver] crate={krate} dep={} skipped_borrowck={skipped} stubbed_files={stubbed} early_cutoff={cutoff_tag} elapsed_ms={ms}",
+                "[nitro-driver] crate={krate} dep={} skipped_borrowck={skipped} stubbed_files={stubbed} early_cutoff={cutoff_tag} elapsed_ms={ms}",
                 self.is_dep
             );
         }
@@ -454,35 +455,35 @@ fn main() -> std::process::ExitCode {
     let is_dep = !is_probe && is_dep_args(&args);
     IS_DEP_CRATE.store(is_dep, Ordering::Relaxed);
 
-    let lazy = !is_probe && env_on("FERROJET_LAZY");
-    let skip_dep_bck = lazy && is_dep && !env_on("FERROJET_STRICT_BORROWCK");
+    let lazy = !is_probe && env_on("CARGO_NITRO_LAZY");
+    let skip_dep_bck = lazy && is_dep && !env_on("CARGO_NITRO_STRICT_BORROWCK");
     SKIP_DEP_BORROWCK.store(skip_dep_bck, Ordering::Relaxed);
 
     if !is_probe
-        && env_on("FERROJET_HINT_UNUSED")
+        && env_on("CARGO_NITRO_HINT_UNUSED")
         && is_dep
         && !has_flag(&args, "hint-mostly-unused")
     {
         args.push("-Zhint-mostly-unused".to_string());
     }
 
-    let force_opt0 = !is_probe && env_on("FERROJET_FORCE_OPT0") && !has_lto(&args);
+    let force_opt0 = !is_probe && env_on("CARGO_NITRO_FORCE_OPT0") && !has_lto(&args);
     if force_opt0 {
         apply_force_opt0(&mut args, is_dep);
     }
 
     // Route non-LTO debug builds to Cranelift, keeping LLVM for any crate with global_asm!/naked_asm!.
     if !is_probe
-        && env_on("FERROJET_CRANELIFT")
+        && env_on("CARGO_NITRO_CRANELIFT")
         && !has_lto(&args)
         && (is_debug_no_lto(&args) || force_opt0)
         && !has_flag(&args, "codegen-backend")
     {
-        let strict_scan = std::env::var("FERROJET_STRICT_ASM_SCAN").as_deref() != Ok("0");
+        let strict_scan = std::env::var("CARGO_NITRO_STRICT_ASM_SCAN").as_deref() != Ok("0");
         if let Some(hit) = find_unsupported_cranelift_asm(&args, strict_scan) {
-            if env_on("FERROJET_LOG_LLVM") {
+            if env_on("CARGO_NITRO_LOG_LLVM") {
                 eprintln!(
-                    "[ferrojet-driver] LLVM_FALLBACK crate={} file={hit}",
+                    "[nitro-driver] LLVM_FALLBACK crate={} file={hit}",
                     find_crate_name(&args)
                 );
             }
@@ -493,7 +494,7 @@ fn main() -> std::process::ExitCode {
 
     if !is_probe
         && !has_flag(&args, "-Zthreads")
-        && let Ok(raw) = std::env::var("FERROJET_THREADS")
+        && let Ok(raw) = std::env::var("CARGO_NITRO_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
         && n > 1
     {
@@ -501,7 +502,7 @@ fn main() -> std::process::ExitCode {
     }
 
     let stub_check_enabled =
-        !is_probe && env_on("FERROJET_STUB_CHECK") && !is_dep && is_metadata_only(&args);
+        !is_probe && env_on("CARGO_NITRO_STUB_CHECK") && !is_dep && is_metadata_only(&args);
     let stub_src_dir = if stub_check_enabled {
         args.iter()
             .find(|a| a.ends_with(".rs") && std::path::Path::new(a.as_str()).is_file())
@@ -513,10 +514,10 @@ fn main() -> std::process::ExitCode {
     } else {
         None
     };
-    let stub_since_nanos = std::env::var("FERROJET_CHECK_SINCE_NANOS")
+    let stub_since_nanos = std::env::var("CARGO_NITRO_CHECK_SINCE_NANOS")
         .ok()
         .and_then(|s| s.trim().parse::<u128>().ok());
-    let stub_edited_files: HashSet<PathBuf> = std::env::var("FERROJET_EDITED_FILES")
+    let stub_edited_files: HashSet<PathBuf> = std::env::var("CARGO_NITRO_EDITED_FILES")
         .unwrap_or_default()
         .split(';')
         .map(str::trim)
@@ -530,7 +531,7 @@ fn main() -> std::process::ExitCode {
     // Interface-only SVH early cutoff for debug workspace `rlib`/`lib` crates.
     let mut svh_sidecar: Option<PathBuf> = None;
     let try_early_cutoff = !is_probe
-        && env_on("FERROJET_EARLY_CUTOFF")
+        && env_on("CARGO_NITRO_EARLY_CUTOFF")
         && !is_dep
         && !has_lto(&args)
         && is_debug_no_lto(&args)
@@ -551,9 +552,9 @@ fn main() -> std::process::ExitCode {
                     .or_else(|| a.strip_prefix("-Cextra-filename="))
             })
             .unwrap_or("");
-        let sidecar_path = PathBuf::from(out_dir).join(format!("lib{crate_name}{extra}.fj-svh"));
+        let sidecar_path = PathBuf::from(out_dir).join(format!("lib{crate_name}{extra}.nitro-svh"));
         // Write sidecar BEFORE running rustc so Cargo's pipelined downstream crates already see
-        // `.fj-svh` when they hash `--extern` inputs during a cold build. Remove it on failure.
+        // `.nitro-svh` when they hash `--extern` inputs during a cold build. Remove it on failure.
         let _ = std::fs::create_dir_all(out_dir);
         let _ = std::fs::write(
             &sidecar_path,
@@ -565,11 +566,11 @@ fn main() -> std::process::ExitCode {
     }
 
     let stubbed_count = Arc::new(AtomicUsize::new(0));
-    let log_enabled = !is_probe && env_on("FERROJET_LOG");
-    let mut callbacks = FerroJetCallbacks {
+    let log_enabled = !is_probe && env_on("CARGO_NITRO_LOG");
+    let mut callbacks = NitroCallbacks {
         start,
         is_dep,
-        items_only: !is_probe && env_on("FERROJET_ITEMS_ONLY"),
+        items_only: !is_probe && env_on("CARGO_NITRO_ITEMS_ONLY"),
         log: log_enabled,
         stub_src_dir,
         stub_since_nanos,
@@ -596,7 +597,7 @@ fn main() -> std::process::ExitCode {
             "0"
         };
         eprintln!(
-            "[ferrojet-driver] crate={krate} dep={is_dep} skipped_borrowck={skipped} stubbed_files={stubbed} early_cutoff={cutoff_tag} elapsed_ms={ms}"
+            "[nitro-driver] crate={krate} dep={is_dep} skipped_borrowck={skipped} stubbed_files={stubbed} early_cutoff={cutoff_tag} elapsed_ms={ms}"
         );
     }
     code

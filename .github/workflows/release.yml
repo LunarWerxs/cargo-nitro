@@ -32,9 +32,9 @@ jobs:
           components: rustc-dev, rustc-codegen-cranelift-preview, llvm-tools
       - name: Run CLI tests (stable)
         run: cargo test
-      - name: Build cargo-ferrojet (stable)
+      - name: Build cargo-nitro (stable)
         run: cargo build --release
-      - name: Build ferrojet-driver (nightly-2026-12-21)
+      - name: Build nitro-driver (nightly-2026-12-21)
         working-directory: driver
         run: cargo +nightly-2026-12-21 build --release
       - name: Package release archive
@@ -42,22 +42,22 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          PKG="ferrojet-${TAG}-${{ matrix.target }}"
+          PKG="cargo-nitro-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
           cp README.md LICENSE "dist/${PKG}/"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/release/cargo-ferrojet.exe "dist/${PKG}/"
-            cp driver/target/release/ferrojet-driver.exe "dist/${PKG}/"
+            cp target/release/cargo-nitro.exe "dist/${PKG}/"
+            cp driver/target/release/nitro-driver.exe "dist/${PKG}/"
             (cd dist && 7z a -tzip "${PKG}.zip" "${PKG}")
           else
-            cp target/release/cargo-ferrojet "dist/${PKG}/"
-            cp driver/target/release/ferrojet-driver "dist/${PKG}/"
+            cp target/release/cargo-nitro "dist/${PKG}/"
+            cp driver/target/release/nitro-driver "dist/${PKG}/"
             (cd dist && tar -czf "${PKG}.tar.gz" "${PKG}")
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ferrojet-${{ matrix.target }}
-          path: dist/ferrojet-*.${{ matrix.ext }}
+          name: cargo-nitro-${{ matrix.target }}
+          path: dist/cargo-nitro-*.${{ matrix.ext }}
 
   release:
     name: Publish GitHub Release
@@ -79,7 +79,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
           cd artifacts
-          sha256sum ferrojet-* > SHA256SUMS.txt
+          sha256sum cargo-nitro-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           cd ..
           NOTES="$(awk -v ver="## [${VER}]" '
@@ -88,12 +88,12 @@ jobs:
             flag { print }
           ' CHANGELOG.md)"
           if [ -z "$NOTES" ]; then
-            NOTES="FerroJet ${TAG} release with prebuilt Windows and Linux binaries."
+            NOTES="Cargo Nitro ${TAG} release with prebuilt Windows and Linux binaries."
           fi
           printf '%s\n' "$NOTES" > /tmp/release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" artifacts/* --clobber
             gh release edit "$TAG" --notes-file /tmp/release-notes.md
           else
-            gh release create "$TAG" artifacts/* --title "FerroJet ${TAG}" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" artifacts/* --title "Cargo Nitro ${TAG}" --notes-file /tmp/release-notes.md
           fi

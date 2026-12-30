@@ -8,7 +8,7 @@ fn temp_dir(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let d = std::env::temp_dir().join(format!(
-        "ferrojet-e2e-{name}-{}-{nanos}",
+        "cargo-nitro-e2e-{name}-{}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&d).unwrap();
@@ -16,7 +16,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cargo-ferrojet"))
+    PathBuf::from(env!("CARGO_BIN_EXE_cargo-nitro"))
 }
 
 #[test]
@@ -47,9 +47,9 @@ fn end_to_end_wrapper_clean_target_hit_and_include_str_invalidation() {
             .args(["build", "--quiet"])
             .env("CARGO_TARGET_DIR", &tdir)
             .env("RUSTC_WRAPPER", &wrapper)
-            .env("FERROJET_CAS_DIR", &cas_dir)
-            .env("FERROJET_STATS_FILE", &stats_file)
-            .env("FERROJET_LOG", "1")
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_STATS_FILE", &stats_file)
+            .env("CARGO_NITRO_LOG", "1")
             .output()
             .unwrap();
         assert!(
@@ -93,7 +93,7 @@ fn end_to_end_wrapper_clean_target_hit_and_include_str_invalidation() {
         "expected MISS after include_str! edit, got: {log3}"
     );
 
-    // Verify FERROJET_STATS_FILE recorded exact MISS/HIT/MISS lines.
+    // Verify CARGO_NITRO_STATS_FILE recorded exact MISS/HIT/MISS lines.
     let stats_raw = fs::read_to_string(&stats_file)
         .unwrap()
         .replace("\r\n", "\n");
@@ -188,8 +188,8 @@ fn end_to_end_multi_crate_workspace_build_rs_proc_macro_lib_bin() {
             .args(["build", "--workspace", "--message-format=short"])
             .env("CARGO_TARGET_DIR", &tdir)
             .env("RUSTC_WRAPPER", &wrapper)
-            .env("FERROJET_CAS_DIR", &cas_dir)
-            .env("FERROJET_LOG", "1")
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_LOG", "1")
             .output()
             .unwrap();
         assert!(
@@ -299,7 +299,7 @@ fn wrapper_works_with_cargo_incremental_enabled() {
             .env("CARGO_INCREMENTAL", "1")
             .env("CARGO_TARGET_DIR", &tdir)
             .env("RUSTC_WRAPPER", &wrapper)
-            .env("FERROJET_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
             .output()
             .unwrap();
         assert!(
@@ -370,8 +370,8 @@ fn e2e_fast_release_tiered_and_thinlto_cache() {
             .current_dir(&ws)
             .args(["build", "--fast-release", "--workspace"])
             .env("CARGO_TARGET_DIR", &tdir)
-            .env("FERROJET_CAS_DIR", &cas_dir)
-            .env("FERROJET_LOG", "1")
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_LOG", "1")
             .output()
             .unwrap();
         assert!(
@@ -492,8 +492,8 @@ fn e2e_cc_wrapper_caches_c_compile_and_invalidates_on_header_edit() {
             .arg("--cc-wrapper")
             .arg(compiler)
             .args(args_for(&obj))
-            .env("FERROJET_CAS_DIR", &cas_dir)
-            .env("FERROJET_LOG", "1")
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_LOG", "1")
             .output()
             .unwrap();
         assert!(
@@ -529,9 +529,9 @@ fn e2e_early_cutoff_skips_downstream_on_body_edit_and_catches_sig_edit() {
         .join("target")
         .join("release")
         .join(if cfg!(windows) {
-            "ferrojet-driver.exe"
+            "nitro-driver.exe"
         } else {
-            "ferrojet-driver"
+            "nitro-driver"
         });
     if !driver_path.is_file() {
         eprintln!(
@@ -600,9 +600,9 @@ fn e2e_early_cutoff_skips_downstream_on_body_edit_and_catches_sig_edit() {
                 &driver_path.to_string_lossy(),
             ])
             .env("CARGO_TARGET_DIR", &tdir)
-            .env("FERROJET_CAS_DIR", &cas_dir)
-            .env("FERROJET_EARLY_CUTOFF", "1")
-            .env("FERROJET_LOG", "1")
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_EARLY_CUTOFF", "1")
+            .env("CARGO_NITRO_LOG", "1")
             .output()
             .unwrap();
         let stdout_val = if out.status.success() {
@@ -698,9 +698,9 @@ fn e2e_stub_check_catches_edited_file_error_and_stubs_siblings() {
         .join("target")
         .join("release")
         .join(if cfg!(windows) {
-            "ferrojet-driver.exe"
+            "nitro-driver.exe"
         } else {
-            "ferrojet-driver"
+            "nitro-driver"
         });
     if !driver_path.is_file() {
         eprintln!(
@@ -743,20 +743,20 @@ fn e2e_stub_check_catches_edited_file_error_and_stubs_siblings() {
                 &driver_path.to_string_lossy(),
             ])
             .env("CARGO_TARGET_DIR", &tdir)
-            .env("FERROJET_CAS_DIR", &cas_dir)
-            .env("FERROJET_LOG", "1")
+            .env("CARGO_NITRO_CAS_DIR", &cas_dir)
+            .env("CARGO_NITRO_LOG", "1")
             .output()
             .unwrap()
     };
 
-    // 1. First check succeeds and writes `.ferrojet-last-check`.
+    // 1. First check succeeds and writes `.cargo-nitro-last-check`.
     let out1 = run_check();
     assert!(
         out1.status.success(),
         "initial check failed:\n{}",
         String::from_utf8_lossy(&out1.stderr)
     );
-    assert!(tdir.join(".ferrojet-last-check").is_file());
+    assert!(tdir.join(".cargo-nitro-last-check").is_file());
 
     // Sleep slightly so edited file mtime is strictly >= last check marker.
     std::thread::sleep(std::time::Duration::from_millis(50));

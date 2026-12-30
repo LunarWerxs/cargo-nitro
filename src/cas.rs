@@ -19,9 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hash::{self, Hasher};
 
-/// Default maximum disk size for the FerroJet CAS cache: 4 GiB.
+/// Default maximum disk size for the Cargo Nitro CAS cache: 4 GiB.
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Minimum non-zero cap allowed via `FERROJET_MAX_GB` (64 MiB).
+/// Minimum non-zero cap allowed via `CARGO_NITRO_MAX_GB` (64 MiB).
 const MIN_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum interval between automatic opportunistic prunes during `store_entry`.
 const AUTO_PRUNE_INTERVAL_SECS: u64 = 60;
@@ -31,7 +31,7 @@ const LAST_USED_TOUCH_INTERVAL_SECS: u64 = 300;
 const STALE_TMP_AGE_SECS: u64 = 60 * 60;
 const SECS_PER_DAY: u64 = 24 * 60 * 60;
 const WIN_LONG_PATH_THRESHOLD: usize = 240;
-const CACHEDIR_TAG_CONTENT: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo-ferrojet.\n";
+const CACHEDIR_TAG_CONTENT: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo-nitro.\n";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -43,15 +43,15 @@ fn now_unix_secs() -> u64 {
 }
 
 /// Returns the configured maximum cache size in bytes.
-/// Checks `FERROJET_MAX_BYTES` first, then `FERROJET_MAX_GB` (float GiB, floor 64 MiB).
+/// Checks `CARGO_NITRO_MAX_BYTES` first, then `CARGO_NITRO_MAX_GB` (float GiB, floor 64 MiB).
 /// Explicit `0` disables automatic eviction. Defaults to 4 GiB.
 pub fn max_cache_bytes() -> u64 {
-    if let Ok(raw) = std::env::var("FERROJET_MAX_BYTES")
+    if let Ok(raw) = std::env::var("CARGO_NITRO_MAX_BYTES")
         && let Ok(val) = raw.trim().parse::<u64>()
     {
         return val;
     }
-    if let Ok(raw) = std::env::var("FERROJET_MAX_GB")
+    if let Ok(raw) = std::env::var("CARGO_NITRO_MAX_GB")
         && let Ok(gb) = raw.trim().parse::<f64>()
         && gb.is_finite()
         && gb >= 0.0
@@ -65,10 +65,10 @@ pub fn max_cache_bytes() -> u64 {
     DEFAULT_MAX_CACHE_BYTES
 }
 
-/// Returns the optional maximum entry age in seconds from `FERROJET_MAX_AGE_DAYS`.
+/// Returns the optional maximum entry age in seconds from `CARGO_NITRO_MAX_AGE_DAYS`.
 /// `0` or unset disables age-based eviction.
 pub fn max_cache_age_secs() -> Option<u64> {
-    let raw = std::env::var("FERROJET_MAX_AGE_DAYS").ok()?;
+    let raw = std::env::var("CARGO_NITRO_MAX_AGE_DAYS").ok()?;
     let days = raw.trim().parse::<u64>().ok()?;
     if days == 0 {
         None
@@ -248,7 +248,7 @@ fn windows_drive_letter(p: &Path) -> Option<char> {
 }
 
 pub fn default_cas_dir(target_hint: Option<&Path>) -> PathBuf {
-    if let Ok(d) = std::env::var("FERROJET_CAS_DIR")
+    if let Ok(d) = std::env::var("CARGO_NITRO_CAS_DIR")
         && !d.trim().is_empty()
     {
         return PathBuf::from(d);
@@ -264,23 +264,23 @@ pub fn default_cas_dir(target_hint: Option<&Path>) -> PathBuf {
             let la_drive = local_app.as_deref().and_then(windows_drive_letter);
             if la_drive != Some(t_drive) {
                 // Keep cache on the same drive as target/ so NTFS hard-links stay instant.
-                return PathBuf::from(format!("{t_drive}:\\.ferrojet-cas"));
+                return PathBuf::from(format!("{t_drive}:\\.cargo-nitro-cas"));
             }
         }
         if let Some(la) = local_app {
-            return la.join("ferrojet").join("cas");
+            return la.join("nitro").join("cas");
         }
-        PathBuf::from("C:\\.ferrojet-cas")
+        PathBuf::from("C:\\.cargo-nitro-cas")
     } else if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.trim().is_empty()
     {
-        PathBuf::from(xdg).join("ferrojet")
+        PathBuf::from(xdg).join("nitro")
     } else if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        PathBuf::from(home).join(".cache").join("ferrojet")
+        PathBuf::from(home).join(".cache").join("nitro")
     } else {
-        PathBuf::from("/tmp/ferrojet-cas")
+        PathBuf::from("/tmp/cargo-nitro-cas")
     }
 }
 
@@ -330,7 +330,7 @@ pub fn rustc_version_digest(rustc: &str, cas_dir: &Path) -> io::Result<String> {
     {
         let _ = fs::create_dir_all(parent);
         let tmp = cache_file.with_extension(format!(
-            "fj-tmp-{}-{}",
+            "cn-tmp-{}-{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -382,7 +382,7 @@ fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
         Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && dst.exists() => {
             // Running executables or loaded proc-macro DLLs cannot be overwritten in place on
             // Windows, but can be moved aside while mapped.
-            let old = sibling_temp_path(dst, "fj-old");
+            let old = sibling_temp_path(dst, "cn-old");
             fs::rename(dst, &old)?;
             match fs::rename(tmp, dst) {
                 Ok(()) => {
@@ -403,7 +403,7 @@ fn hard_link_or_copy_inner(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = sibling_temp_path(dst, "fj-tmp");
+    let tmp = sibling_temp_path(dst, "cn-tmp");
     if fs::hard_link(src, &tmp).is_err() {
         let _ = fs::remove_file(&tmp);
         fs::copy(src, &tmp)?;
@@ -537,7 +537,7 @@ pub fn find_and_restore(
             Ok(s) => s,
             Err(_) => continue,
         };
-        let strict_verify = std::env::var("FERROJET_STRICT_VERIFY").as_deref() == Ok("1");
+        let strict_verify = std::env::var("CARGO_NITRO_STRICT_VERIFY").as_deref() == Ok("1");
         let mut ok = true;
         for (idx, line) in manifest.lines().enumerate() {
             let parts: Vec<&str> = line.split('\t').collect();
@@ -563,7 +563,7 @@ pub fn find_and_restore(
             }
             // Entries are staged in `.tmp-*` and committed via atomic rename. Validate size by
             // default so hard-link hits stay O(1); opt into full SHA-256 re-verification with
-            // `FERROJET_STRICT_VERIFY=1`.
+            // `CARGO_NITRO_STRICT_VERIFY=1`.
             if strict_verify {
                 if let Ok((got_hash, _)) = hash::hash_file_hex(&src) {
                     if got_hash != expected_hash {
@@ -1200,7 +1200,7 @@ pub fn prune_with_policy(
 
 /// Evict least-recently-used CAS entries when total bytes exceed `max_bytes`,
 /// pruning down to 85% of `max_bytes` to avoid thrashing on every write.
-/// Also enforces `FERROJET_MAX_AGE_DAYS` if configured. Returns `(removed_entries, freed_bytes)`.
+/// Also enforces `CARGO_NITRO_MAX_AGE_DAYS` if configured. Returns `(removed_entries, freed_bytes)`.
 #[cfg(test)]
 pub fn prune_to_limit(cas_dir: &Path, max_bytes: u64) -> io::Result<(usize, u64)> {
     prune_with_policy(cas_dir, max_bytes, max_cache_age_secs())

@@ -10,11 +10,11 @@ mod tests;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// When invoked as a Cargo subcommand (`cargo ferrojet build`), Cargo passes `"ferrojet"` as
-/// `argv[1]`. Strip that leading token so both `cargo ferrojet build` and `cargo-ferrojet build`
+/// When invoked as a Cargo subcommand (`cargo nitro build`), Cargo passes `"nitro"` as
+/// `argv[1]`. Strip that leading token so both `cargo nitro build` and `cargo-nitro build`
 /// work identically.
 pub(crate) fn strip_cargo_subcommand_prefix(args: &[String]) -> &[String] {
-    if args.first().map(|s| s.as_str()) == Some("ferrojet") {
+    if args.first().map(|s| s.as_str()) == Some("nitro") {
         &args[1..]
     } else {
         args
@@ -23,18 +23,18 @@ pub(crate) fn strip_cargo_subcommand_prefix(args: &[String]) -> &[String] {
 
 fn print_usage() {
     eprintln!(
-        "cargo-ferrojet {VERSION} — drop-in Rust build accelerator (SHA-256 build cache + Cranelift dev mode)\n\
+        "cargo-nitro {VERSION} — drop-in Rust build accelerator (SHA-256 build cache + Cranelift dev mode)\n\
          Usage:\n\
-           cargo ferrojet build [--stable] [--fast-cold] [--fast-release] [--lazy] [--cranelift] [--no-cc-cache] [--driver PATH] [--windows-trimmed PATH] [cargo args...]\n\
-           cargo ferrojet test  [flags...] [cargo args...]\n\
-           cargo ferrojet check [flags...] [cargo args...]\n\
-           cargo ferrojet run   [flags...] [cargo args...]\n\
-           cargo ferrojet clippy [cargo args...]\n\
-           cargo ferrojet status\n\
-           cargo ferrojet cache-prune [--dry-run]\n\
-           cargo ferrojet cache-clear\n\
-         As RUSTC_WRAPPER: cargo-ferrojet <rustc> <args...>\n\
-         As CC wrapper:    cargo-ferrojet --cc-wrapper <compiler> <args...>"
+           cargo nitro build [--stable] [--fast-cold] [--fast-release] [--lazy] [--cranelift] [--no-cc-cache] [--driver PATH] [--windows-trimmed PATH] [cargo args...]\n\
+           cargo nitro test  [flags...] [cargo args...]\n\
+           cargo nitro check [flags...] [cargo args...]\n\
+           cargo nitro run   [flags...] [cargo args...]\n\
+           cargo nitro clippy [cargo args...]\n\
+           cargo nitro status\n\
+           cargo nitro cache-prune [--dry-run]\n\
+           cargo nitro cache-clear\n\
+         As RUSTC_WRAPPER: cargo-nitro <rustc> <args...>\n\
+         As CC wrapper:    cargo-nitro --cc-wrapper <compiler> <args...>"
     );
 }
 
@@ -52,7 +52,7 @@ fn main() {
             std::process::exit(0);
         }
         "--version" | "-V" => {
-            println!("cargo-ferrojet {VERSION}");
+            println!("cargo-nitro {VERSION}");
             std::process::exit(0);
         }
         "--wrapper" => {

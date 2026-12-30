@@ -1,6 +1,6 @@
-//! High-level Cargo launcher (`cargo ferrojet build|test|check|run|clippy|status|cache-prune|cache-clear`).
+//! High-level Cargo launcher (`cargo nitro build|test|check|run|clippy|status|cache-prune|cache-clear`).
 //! Pure CPU, zero external dependencies. Works zero-config on stable Rust as a SHA-256 build cache,
-//! and automatically unlocks 3x-5x faster cold dev builds when `ferrojet-driver` + nightly are installed.
+//! and automatically unlocks 3x-5x faster cold dev builds when `nitro-driver` + nightly are installed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +29,7 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
                 None => "not installed (caching runs on stable Rust)".to_string(),
             };
             println!(
-                "cargo-ferrojet CAS: {}\n  primary keys:      {}\n  stored entries:    {}\n  stored bytes:      {:.2} MiB\n  cc entries:        {} ({:.2} MiB)\n  thinlto cache:     {:.2} MiB\n  max cap:           {}\n  ferrojet-driver:   {}\n  nightly toolchain: {}",
+                "cargo-nitro CAS: {}\n  primary keys:      {}\n  stored entries:    {}\n  stored bytes:      {:.2} MiB\n  cc entries:        {} ({:.2} MiB)\n  thinlto cache:     {:.2} MiB\n  max cap:           {}\n  nitro-driver:   {}\n  nightly toolchain: {}",
                 dir.display(),
                 st.primary_buckets,
                 st.total_entries,
@@ -57,7 +57,7 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
                 match cas::plan_prune(&dir, cap, max_age) {
                     Ok(plan) => {
                         println!(
-                            "cargo-ferrojet (dry-run): would prune {} entries ({:.2} MiB freed), remaining {:.2} MiB / {}",
+                            "cargo-nitro (dry-run): would prune {} entries ({:.2} MiB freed), remaining {:.2} MiB / {}",
                             plan.to_remove.len(),
                             plan.freed_bytes as f64 / (1024.0 * 1024.0),
                             plan.total_bytes.saturating_sub(plan.freed_bytes) as f64
@@ -67,7 +67,7 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
                         0
                     }
                     Err(e) => {
-                        eprintln!("cargo-ferrojet: prune plan failed: {e}");
+                        eprintln!("cargo-nitro: prune plan failed: {e}");
                         1
                     }
                 }
@@ -76,7 +76,7 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
                     Ok((removed, freed)) => {
                         let st = cas::stats(&dir);
                         println!(
-                            "cargo-ferrojet: pruned {} entries ({:.2} MiB freed), remaining {:.2} MiB / {}",
+                            "cargo-nitro: pruned {} entries ({:.2} MiB freed), remaining {:.2} MiB / {}",
                             removed,
                             freed as f64 / (1024.0 * 1024.0),
                             st.total_bytes as f64 / (1024.0 * 1024.0),
@@ -85,7 +85,7 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
                         0
                     }
                     Err(e) => {
-                        eprintln!("cargo-ferrojet: prune failed: {e}");
+                        eprintln!("cargo-nitro: prune failed: {e}");
                         1
                     }
                 }
@@ -95,11 +95,11 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
             let dir = cas::default_cas_dir(None);
             match cas::clear(&dir) {
                 Ok(()) => {
-                    println!("cargo-ferrojet: cleared {}", dir.display());
+                    println!("cargo-nitro: cleared {}", dir.display());
                     0
                 }
                 Err(e) => {
-                    eprintln!("cargo-ferrojet: clear failed: {e}");
+                    eprintln!("cargo-nitro: clear failed: {e}");
                     1
                 }
             }
@@ -107,7 +107,7 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
         "build" | "test" | "check" | "run" | "clippy" => run_cargo(subcmd, args),
         other => {
             eprintln!(
-                "cargo-ferrojet: unknown subcommand '{other}' (expected build|test|check|run|clippy|status|cache-prune|cache-clear)"
+                "cargo-nitro: unknown subcommand '{other}' (expected build|test|check|run|clippy|status|cache-prune|cache-clear)"
             );
             2
         }
@@ -116,16 +116,16 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
 
 fn driver_bin_name() -> &'static str {
     if cfg!(windows) {
-        "ferrojet-driver.exe"
+        "nitro-driver.exe"
     } else {
-        "ferrojet-driver"
+        "nitro-driver"
     }
 }
 
-/// Locate `ferrojet-driver`:
+/// Locate `nitro-driver`:
 /// 1. Explicit `--driver` flag if provided and exists.
-/// 2. `FERROJET_DRIVER` env var if non-empty and exists.
-/// 3. Sibling binary next to `cargo-ferrojet`.
+/// 2. `CARGO_NITRO_DRIVER` env var if non-empty and exists.
+/// 3. Sibling binary next to `cargo-nitro`.
 /// 4. `PATH` lookup.
 pub(crate) fn resolve_driver_path(explicit: Option<&str>) -> Option<PathBuf> {
     if let Some(d) = explicit {
@@ -135,7 +135,7 @@ pub(crate) fn resolve_driver_path(explicit: Option<&str>) -> Option<PathBuf> {
         }
         return None;
     }
-    if let Ok(env_d) = std::env::var("FERROJET_DRIVER")
+    if let Ok(env_d) = std::env::var("CARGO_NITRO_DRIVER")
         && !env_d.trim().is_empty()
     {
         let p = PathBuf::from(env_d);
@@ -163,12 +163,12 @@ pub(crate) fn resolve_driver_path(explicit: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the nightly toolchain to use with `ferrojet-driver` / Cranelift:
-/// 1. `FERROJET_TOOLCHAIN` env var if installed.
+/// Resolve the nightly toolchain to use with `nitro-driver` / Cranelift:
+/// 1. `CARGO_NITRO_TOOLCHAIN` env var if installed.
 /// 2. `nightly-2026-12-21` if installed.
 /// 3. `nightly` if installed.
 pub(crate) fn resolve_nightly_toolchain() -> Option<String> {
-    if let Ok(tc) = std::env::var("FERROJET_TOOLCHAIN")
+    if let Ok(tc) = std::env::var("CARGO_NITRO_TOOLCHAIN")
         && !tc.trim().is_empty()
         && has_toolchain(tc.trim())
     {
@@ -374,7 +374,7 @@ fn maybe_inject_fast_linker(
     toolchain: Option<&str>,
     jobs: usize,
 ) {
-    if std::env::var("FERROJET_LINKER")
+    if std::env::var("CARGO_NITRO_LINKER")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
     {
@@ -471,7 +471,7 @@ fn append_env_path(cmd: &mut Command, var: &str, dir: &Path) {
 }
 
 /// Hard-link (or copy) `self_exe` to `<cas_dir>/bin/cachepot[.exe]` so `cc-rs` recognizes
-/// `RUSTC_WRAPPER` and automatically routes C/C++ `build.rs` compiles through FerroJet's CAS
+/// `RUSTC_WRAPPER` and automatically routes C/C++ `build.rs` compiles through Cargo Nitro's CAS
 /// while preserving `vswhere`/`vcvars` MSVC auto-discovery.
 fn ensure_cachepot_shim(self_exe: &Path, cas_dir: &Path) -> Option<PathBuf> {
     let shim_name = if cfg!(windows) {
@@ -540,13 +540,13 @@ fn find_bundled_unix_lld(toolchain: Option<&str>) -> Option<PathBuf> {
 fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     let mut nightly_fast = false;
     let mut fast_cold = false;
-    let mut fast_release = std::env::var("FERROJET_FAST_RELEASE").as_deref() == Ok("1");
+    let mut fast_release = std::env::var("CARGO_NITRO_FAST_RELEASE").as_deref() == Ok("1");
     let mut force_stable = false;
     let mut lazy = false;
     let mut cranelift = false;
-    let mut no_cc_cache = std::env::var("FERROJET_CC_CACHE").as_deref() == Ok("0");
+    let mut no_cc_cache = std::env::var("CARGO_NITRO_CC_CACHE").as_deref() == Ok("0");
     let mut driver: Option<String> = None;
-    let mut windows_trimmed: Option<PathBuf> = std::env::var("FERROJET_WINDOWS_TRIMMED")
+    let mut windows_trimmed: Option<PathBuf> = std::env::var("CARGO_NITRO_WINDOWS_TRIMMED")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
@@ -613,21 +613,21 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     let skip_nightly_probe = force_stable
         || is_release
         || (subcmd == "clippy" && !nightly_fast)
-        || (std::env::var("FERROJET_DEFAULT_STABLE").as_deref() == Ok("1") && !nightly_fast);
+        || (std::env::var("CARGO_NITRO_DEFAULT_STABLE").as_deref() == Ok("1") && !nightly_fast);
     let resolved_nightly = if skip_nightly_probe {
         None
     } else {
         resolve_nightly_toolchain()
     };
 
-    // Default dev builds to the fast-cold stack (ferrojet-driver + Cranelift + opt-level=0/debug=0
-    // + -Zthreads) whenever both ferrojet-driver and a nightly toolchain are installed.
-    // Pass `--stable` or `--release` (or set FERROJET_DEFAULT_STABLE=1) to stay on stock stable.
+    // Default dev builds to the fast-cold stack (nitro-driver + Cranelift + opt-level=0/debug=0
+    // + -Zthreads) whenever both nitro-driver and a nightly toolchain are installed.
+    // Pass `--stable` or `--release` (or set CARGO_NITRO_DEFAULT_STABLE=1) to stay on stock stable.
     let explicit_mode =
         force_stable || is_release || nightly_fast || lazy || cranelift || driver.is_some();
     if !explicit_mode
         && subcmd != "clippy"
-        && std::env::var("FERROJET_DEFAULT_STABLE").as_deref() != Ok("1")
+        && std::env::var("CARGO_NITRO_DEFAULT_STABLE").as_deref() != Ok("1")
         && resolved_driver.is_some()
         && resolved_nightly.is_some()
     {
@@ -640,7 +640,7 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     let self_exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("cargo-ferrojet: cannot locate own exe: {e}");
+            eprintln!("cargo-nitro: cannot locate own exe: {e}");
             return 1;
         }
     };
@@ -681,7 +681,7 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
                     .arg(format!("patch.crates-io.windows.path=\"{toml_path}\""));
             } else {
                 eprintln!(
-                    "cargo-ferrojet: --windows-trimmed skipped (Cargo.toml not found in {})",
+                    "cargo-nitro: --windows-trimmed skipped (Cargo.toml not found in {})",
                     wt_path.display()
                 );
             }
@@ -693,13 +693,13 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     let wrapper_exe = if !no_cc_cache {
         ensure_cachepot_shim(&self_exe, &cas_dir_for_shim).unwrap_or_else(|| self_exe.clone())
     } else {
-        cmd.env("FERROJET_CC_CACHE", "0");
+        cmd.env("CARGO_NITRO_CC_CACHE", "0");
         self_exe.clone()
     };
     cmd.env("RUSTC_WRAPPER", &wrapper_exe);
 
     if fast_release && is_release {
-        cmd.env("FERROJET_FAST_RELEASE", "1");
+        cmd.env("CARGO_NITRO_FAST_RELEASE", "1");
         let lld_path = if cfg!(all(windows, target_env = "msvc")) {
             detect_windows_rust_lld(None).or_else(|| detect_windows_lld_link(None))
         } else {
@@ -708,7 +708,7 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
         if let Some(lld) = lld_path {
             let thinlto_dir = cas_dir_for_shim.join("thinlto");
             let _ = std::fs::create_dir_all(&thinlto_dir);
-            cmd.env("FERROJET_THINLTO_CACHE_DIR", &thinlto_dir);
+            cmd.env("CARGO_NITRO_THINLTO_CACHE_DIR", &thinlto_dir);
             if !has_user_linker_override(&cargo_args) && !has_target_flag(&cargo_args) {
                 if cfg!(all(windows, target_env = "msvc")) && std::env::consts::ARCH == "x86_64" {
                     let escaped = lld.to_string_lossy().replace('\\', "/");
@@ -722,9 +722,9 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             }
         } else {
             eprintln!(
-                "cargo-ferrojet: warning: matching lld not found; --fast-release falling back to -C lto=thin without ThinLTO cache"
+                "cargo-nitro: warning: matching lld not found; --fast-release falling back to -C lto=thin without ThinLTO cache"
             );
-            cmd.env_remove("FERROJET_THINLTO_CACHE_DIR");
+            cmd.env_remove("CARGO_NITRO_THINLTO_CACHE_DIR");
         }
     }
 
@@ -737,7 +737,7 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
         if let Some(rustc_path) = resolve_rustc_path(tc_opt) {
             let rustc_str = rustc_path.to_string_lossy();
             if let Ok(digest) = cas::rustc_version_digest(&rustc_str, &cas_dir) {
-                cmd.env("FERROJET_RUSTC_VER_HASH", digest);
+                cmd.env("CARGO_NITRO_RUSTC_VER_HASH", digest);
             }
         } else if use_nightly {
             if let Ok(out) = Command::new("rustc")
@@ -748,50 +748,50 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             {
                 let mut h = crate::hash::Hasher::new();
                 h.update(&out.stdout);
-                cmd.env("FERROJET_RUSTC_VER_HASH", h.finalize_hex());
+                cmd.env("CARGO_NITRO_RUSTC_VER_HASH", h.finalize_hex());
             }
         } else if let Ok(digest) = cas::rustc_version_digest("rustc", &cas_dir) {
-            cmd.env("FERROJET_RUSTC_VER_HASH", digest);
+            cmd.env("CARGO_NITRO_RUSTC_VER_HASH", digest);
         }
     }
 
     if use_nightly && (lazy || driver.is_some()) {
         if let Some(drv) = resolved_driver {
-            cmd.env("FERROJET_DRIVER", &drv);
+            cmd.env("CARGO_NITRO_DRIVER", &drv);
             if lazy {
-                cmd.env("FERROJET_LAZY", "1");
+                cmd.env("CARGO_NITRO_LAZY", "1");
             }
             if cranelift {
-                cmd.env("FERROJET_CRANELIFT", "1");
+                cmd.env("CARGO_NITRO_CRANELIFT", "1");
             }
-            if std::env::var("FERROJET_EARLY_CUTOFF").as_deref() != Ok("0") {
-                cmd.env("FERROJET_EARLY_CUTOFF", "1");
+            if std::env::var("CARGO_NITRO_EARLY_CUTOFF").as_deref() != Ok("0") {
+                cmd.env("CARGO_NITRO_EARLY_CUTOFF", "1");
                 // Early cutoff + CAS replaces Cargo's per-crate incremental dir and avoids
                 // rustc `verify_ich` panics when an upstream crate keeps the same interface SVH.
                 cmd.env("CARGO_INCREMENTAL", "0");
             }
-            if subcmd == "check" && std::env::var("FERROJET_STUB_CHECK").as_deref() != Ok("0") {
+            if subcmd == "check" && std::env::var("CARGO_NITRO_STUB_CHECK").as_deref() != Ok("0") {
                 let marker = std::env::var_os("CARGO_TARGET_DIR")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("target"))
-                    .join(".ferrojet-last-check");
+                    .join(".cargo-nitro-last-check");
                 if let Ok(raw) = std::fs::read_to_string(&marker)
                     && raw.trim().parse::<u128>().is_ok()
                 {
-                    cmd.env("FERROJET_STUB_CHECK", "1");
-                    cmd.env("FERROJET_CHECK_SINCE_NANOS", raw.trim());
+                    cmd.env("CARGO_NITRO_STUB_CHECK", "1");
+                    cmd.env("CARGO_NITRO_CHECK_SINCE_NANOS", raw.trim());
                 }
             }
             if fast_cold {
-                cmd.env("FERROJET_FORCE_OPT0", "1");
-                if std::env::var("FERROJET_THREADS").is_err() {
+                cmd.env("CARGO_NITRO_FORCE_OPT0", "1");
+                if std::env::var("CARGO_NITRO_THREADS").is_err() {
                     // Avoid oversubscribing CPUs when Cargo already runs many parallel crate jobs.
                     let threads = if jobs >= cpus.div_ceil(2) {
                         1
                     } else {
                         (cpus / jobs.max(1)).clamp(1, 8)
                     };
-                    cmd.env("FERROJET_THREADS", threads.to_string());
+                    cmd.env("CARGO_NITRO_THREADS", threads.to_string());
                 }
                 // Pass opt-level=0 / debug=0 at Cargo level so build scripts & cc see dev settings
                 // (do NOT touch build-override — repos with heavy build.rs scripts need it fast).
@@ -807,7 +807,7 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
                     cmd.env("CFLAGS_x86_64_pc_windows_msvc", "/Od");
                 }
             }
-            // Expose the nightly sysroot runtime library directory so `ferrojet-driver` can load
+            // Expose the nightly sysroot runtime library directory so `nitro-driver` can load
             // `rustc_driver` on Windows (PATH), Linux (LD_LIBRARY_PATH), and macOS
             // (`DYLD_FALLBACK_LIBRARY_PATH` to avoid dyld interposition overhead).
             if let Some(sysroot) = nightly_sysroot(&chosen_toolchain) {
@@ -826,7 +826,7 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
                 }
             }
         } else {
-            eprintln!("cargo-ferrojet: warning: ferrojet-driver not found; running stock rustc");
+            eprintln!("cargo-nitro: warning: nitro-driver not found; running stock rustc");
         }
     } else if use_nightly && cranelift {
         let already_set = std::env::var("CARGO_ENCODED_RUSTFLAGS")
@@ -848,14 +848,14 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     let code = match cmd.status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("cargo-ferrojet: failed to run cargo: {e}");
+            eprintln!("cargo-nitro: failed to run cargo: {e}");
             1
         }
     };
     if code == 0
         && subcmd == "check"
         && use_custom_driver
-        && std::env::var("FERROJET_STUB_CHECK").as_deref() != Ok("0")
+        && std::env::var("CARGO_NITRO_STUB_CHECK").as_deref() != Ok("0")
     {
         let tgt = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
@@ -865,7 +865,10 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let _ = std::fs::write(tgt.join(".ferrojet-last-check"), format!("{now_nanos}\n"));
+        let _ = std::fs::write(
+            tgt.join(".cargo-nitro-last-check"),
+            format!("{now_nanos}\n"),
+        );
     }
     cas::maybe_auto_prune(&cas::default_cas_dir(None));
     code

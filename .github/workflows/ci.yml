@@ -43,21 +43,21 @@ jobs:
           components: rustc-dev, rustc-codegen-cranelift-preview, llvm-tools
       - name: Run CLI tests (stable)
         run: cargo test
-      - name: Build cargo-ferrojet (stable)
+      - name: Build cargo-nitro (stable)
         run: cargo build --release
-      - name: Build ferrojet-driver (nightly-2026-12-21)
+      - name: Build nitro-driver (nightly-2026-12-21)
         working-directory: driver
         run: cargo +nightly-2026-12-21 build --release
-      - name: Smoke test (MISS then HIT with ferrojet-driver)
+      - name: Smoke test (MISS then HIT with nitro-driver)
         shell: bash
         run: |
           set -euo pipefail
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp driver/target/release/ferrojet-driver.exe target/release/ferrojet-driver.exe
-            BIN="$PWD/target/release/cargo-ferrojet.exe"
+            cp driver/target/release/nitro-driver.exe target/release/nitro-driver.exe
+            BIN="$PWD/target/release/cargo-nitro.exe"
           else
-            cp driver/target/release/ferrojet-driver target/release/ferrojet-driver
-            BIN="$PWD/target/release/cargo-ferrojet"
+            cp driver/target/release/nitro-driver target/release/nitro-driver
+            BIN="$PWD/target/release/cargo-nitro"
           fi
           TMP_DIR="$(mktemp -d)"
           mkdir -p "$TMP_DIR/proj/src"
@@ -69,12 +69,12 @@ jobs:
           EOF
           cat > "$TMP_DIR/proj/src/main.rs" <<'EOF'
           fn main() {
-              println!("ferrojet-smoke-ok");
+              println!("cargo-nitro-smoke-ok");
           }
           EOF
-          export FERROJET_CAS_DIR="$TMP_DIR/cas"
-          export FERROJET_LOG=1
-          export FERROJET_LOG_LLVM=1
+          export CARGO_NITRO_CAS_DIR="$TMP_DIR/cas"
+          export CARGO_NITRO_LOG=1
+          export CARGO_NITRO_LOG_LLVM=1
           "$BIN" status
           LOG1="$TMP_DIR/build1.log"
           LOG2="$TMP_DIR/build2.log"
@@ -87,5 +87,5 @@ jobs:
           else
             OUT="$("$TMP_DIR/t2/debug/fj_smoke")"
           fi
-          test "$OUT" = "ferrojet-smoke-ok"
+          test "$OUT" = "cargo-nitro-smoke-ok"
           echo "Smoke test passed: $OUT"

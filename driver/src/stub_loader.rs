@@ -1,4 +1,4 @@
-//! `StubbingFileLoader` for `cargo ferrojet check`.
+//! `StubbingFileLoader` for `cargo nitro check`.
 //! Reads unchanged sibling `.rs` files from disk and strips their concrete function bodies
 //! to `{ loop {} }` (preserving line counts) so `rustc` skips redundant body typeck/borrowck.
 //! Fails closed to verbatim file contents on any hazard or error.
