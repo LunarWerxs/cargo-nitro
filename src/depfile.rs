@@ -108,8 +108,10 @@ pub fn existing_dep_files(depfile: &Path, content: &str) -> Vec<String> {
         if let Some(abs) = resolved
             && abs.is_file()
         {
-            // Store the canonical absolute path so CAS lookups stay valid across different target dirs/cwds.
-            out.insert(abs.to_string_lossy().to_string());
+            // Store the lexically normalized absolute path without filesystem canonicalize syscalls
+            // so CAS lookups stay valid across different target dirs/cwds and `./` / `../` spellings.
+            let norm = crate::cas::normalize_lexical(&abs.to_string_lossy());
+            out.insert(norm);
         }
     }
     out.into_iter().collect()

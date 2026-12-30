@@ -3,8 +3,14 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp_dir(name: &str) -> PathBuf {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let d = std::env::temp_dir().join(format!("ferrojet-e2e-{name}-{}-{nanos}", std::process::id()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let d = std::env::temp_dir().join(format!(
+        "ferrojet-e2e-{name}-{}-{nanos}",
+        std::process::id()
+    ));
     fs::create_dir_all(&d).unwrap();
     d
 }
@@ -46,8 +52,14 @@ fn end_to_end_wrapper_clean_target_hit_and_include_str_invalidation() {
             .env("FERROJET_LOG", "1")
             .output()
             .unwrap();
-        assert!(out.status.success(), "cargo build failed: {}", String::from_utf8_lossy(&out.stderr));
-        let bin = tdir.join("debug").join(if cfg!(windows) { "demo.exe" } else { "demo" });
+        assert!(
+            out.status.success(),
+            "cargo build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bin = tdir
+            .join("debug")
+            .join(if cfg!(windows) { "demo.exe" } else { "demo" });
         let run_out = std::process::Command::new(bin).output().unwrap();
         assert!(run_out.status.success());
         (
@@ -59,22 +71,36 @@ fn end_to_end_wrapper_clean_target_hit_and_include_str_invalidation() {
     // 1. Cold build populates CAS.
     let (v1, log1) = run_cargo("t1");
     assert_eq!(v1, "hello-v1");
-    assert!(log1.contains("MISS demo"), "expected MISS on cold build, got: {log1}");
+    assert!(
+        log1.contains("MISS demo"),
+        "expected MISS on cold build, got: {log1}"
+    );
 
     // 2. Clean target directory t2 must HIT CAS and produce identical binary.
     let (v1_hit, log2) = run_cargo("t2");
     assert_eq!(v1_hit, "hello-v1");
-    assert!(log2.contains("HIT  demo"), "expected HIT on clean target t2, got: {log2}");
+    assert!(
+        log2.contains("HIT  demo"),
+        "expected HIT on clean target t2, got: {log2}"
+    );
 
     // 3. Edit include_str! asset -> MUST MISS and produce updated output.
     fs::write(proj.join("src").join("asset.txt"), "hello-v2").unwrap();
     let (v2, log3) = run_cargo("t3");
     assert_eq!(v2, "hello-v2");
-    assert!(log3.contains("MISS demo"), "expected MISS after include_str! edit, got: {log3}");
+    assert!(
+        log3.contains("MISS demo"),
+        "expected MISS after include_str! edit, got: {log3}"
+    );
 
     // Verify FERROJET_STATS_FILE recorded exact MISS/HIT/MISS lines.
-    let stats_raw = fs::read_to_string(&stats_file).unwrap().replace("\r\n", "\n");
-    assert_eq!(stats_raw, "MISS demo\nHIT demo\nMISS demo\n", "unexpected stats file: {stats_raw:?}");
+    let stats_raw = fs::read_to_string(&stats_file)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(
+        stats_raw, "MISS demo\nHIT demo\nMISS demo\n",
+        "unexpected stats file: {stats_raw:?}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -128,7 +154,11 @@ fn end_to_end_multi_crate_workspace_build_rs_proc_macro_lib_bin() {
          }\n",
     )
     .unwrap();
-    fs::write(ws.join("my_lib").join("src").join("lib_asset.txt"), "inc-v1").unwrap();
+    fs::write(
+        ws.join("my_lib").join("src").join("lib_asset.txt"),
+        "inc-v1",
+    )
+    .unwrap();
     fs::write(
         ws.join("my_lib").join("src").join("lib.rs"),
         "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
@@ -168,7 +198,11 @@ fn end_to_end_multi_crate_workspace_build_rs_proc_macro_lib_bin() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         );
-        let bin = tdir.join("debug").join(if cfg!(windows) { "my_bin.exe" } else { "my_bin" });
+        let bin = tdir.join("debug").join(if cfg!(windows) {
+            "my_bin.exe"
+        } else {
+            "my_bin"
+        });
         let run_out = std::process::Command::new(bin).output().unwrap();
         assert!(run_out.status.success());
         (
@@ -181,31 +215,59 @@ fn end_to_end_multi_crate_workspace_build_rs_proc_macro_lib_bin() {
     let (v1, log1) = run_ws("t1");
     assert_eq!(v1, "gen-v1|inc-v1|macro-ok");
     for krate in ["my_macro", "my_lib", "my_bin"] {
-        assert!(log1.contains(&format!("MISS {krate}")), "expected MISS {krate} on cold build:\n{log1}");
+        assert!(
+            log1.contains(&format!("MISS {krate}")),
+            "expected MISS {krate} on cold build:\n{log1}"
+        );
     }
 
     // (b) Brand-new empty target dir t2 must HIT CAS across ALL crates and match output.
     let (v1_hit, log2) = run_ws("t2");
     assert_eq!(v1_hit, "gen-v1|inc-v1|macro-ok");
     for krate in ["my_macro", "my_lib", "my_bin"] {
-        assert!(log2.contains(&format!("HIT  {krate}")), "expected HIT {krate} on clean target t2:\n{log2}");
+        assert!(
+            log2.contains(&format!("HIT  {krate}")),
+            "expected HIT {krate} on clean target t2:\n{log2}"
+        );
     }
 
     // (c1) Edit OUT_DIR-generated input -> my_lib (and my_bin) MUST MISS and update output.
     fs::write(ws.join("my_lib").join("gen_input.txt"), "gen-v2").unwrap();
     let (v2, log3) = run_ws("t3");
     assert_eq!(v2, "gen-v2|inc-v1|macro-ok");
-    assert!(log3.contains("MISS my_lib"), "expected MISS my_lib after OUT_DIR input edit:\n{log3}");
-    assert!(log3.contains("MISS my_bin"), "expected MISS my_bin after my_lib changed:\n{log3}");
-    assert!(log3.contains("HIT  my_macro"), "expected HIT my_macro (untouched):\n{log3}");
+    assert!(
+        log3.contains("MISS my_lib"),
+        "expected MISS my_lib after OUT_DIR input edit:\n{log3}"
+    );
+    assert!(
+        log3.contains("MISS my_bin"),
+        "expected MISS my_bin after my_lib changed:\n{log3}"
+    );
+    assert!(
+        log3.contains("HIT  my_macro"),
+        "expected HIT my_macro (untouched):\n{log3}"
+    );
 
     // (c2) Edit include_str! input -> my_lib (and my_bin) MUST MISS and update output.
-    fs::write(ws.join("my_lib").join("src").join("lib_asset.txt"), "inc-v2").unwrap();
+    fs::write(
+        ws.join("my_lib").join("src").join("lib_asset.txt"),
+        "inc-v2",
+    )
+    .unwrap();
     let (v3, log4) = run_ws("t4");
     assert_eq!(v3, "gen-v2|inc-v2|macro-ok");
-    assert!(log4.contains("MISS my_lib"), "expected MISS my_lib after include_str! edit:\n{log4}");
-    assert!(log4.contains("MISS my_bin"), "expected MISS my_bin after my_lib changed:\n{log4}");
-    assert!(log4.contains("HIT  my_macro"), "expected HIT my_macro (untouched):\n{log4}");
+    assert!(
+        log4.contains("MISS my_lib"),
+        "expected MISS my_lib after include_str! edit:\n{log4}"
+    );
+    assert!(
+        log4.contains("MISS my_bin"),
+        "expected MISS my_bin after my_lib changed:\n{log4}"
+    );
+    assert!(
+        log4.contains("HIT  my_macro"),
+        "expected HIT my_macro (untouched):\n{log4}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -221,7 +283,11 @@ fn wrapper_works_with_cargo_incremental_enabled() {
         "[package]\nname = \"inc_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
-    fs::write(proj.join("src").join("main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+    fs::write(
+        proj.join("src").join("main.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .unwrap();
 
     let wrapper = bin_path();
 
@@ -236,15 +302,27 @@ fn wrapper_works_with_cargo_incremental_enabled() {
             .env("FERROJET_CAS_DIR", &cas_dir)
             .output()
             .unwrap();
-        assert!(out.status.success(), "cargo incremental build failed: {}", String::from_utf8_lossy(&out.stderr));
-        let bin = tdir.join("debug").join(if cfg!(windows) { "inc_demo.exe" } else { "inc_demo" });
+        assert!(
+            out.status.success(),
+            "cargo incremental build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bin = tdir.join("debug").join(if cfg!(windows) {
+            "inc_demo.exe"
+        } else {
+            "inc_demo"
+        });
         let run_out = std::process::Command::new(bin).output().unwrap();
         assert!(run_out.status.success());
         String::from_utf8_lossy(&run_out.stdout).trim().to_string()
     };
 
     assert_eq!(run("t1"), "v1");
-    fs::write(proj.join("src").join("main.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+    fs::write(
+        proj.join("src").join("main.rs"),
+        "fn main() { println!(\"v2\"); }\n",
+    )
+    .unwrap();
     assert_eq!(run("t1"), "v2");
     assert_eq!(run("t2"), "v2");
 

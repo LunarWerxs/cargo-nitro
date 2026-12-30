@@ -5,10 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   cli:
     name: CLI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +27,9 @@ jobs:
 
   driver:
     name: Driver + Smoke (${{ matrix.os }})
+    needs: cli
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +41,8 @@ jobs:
         with:
           toolchain: nightly-2026-12-21
           components: rustc-dev, rustc-codegen-cranelift-preview, llvm-tools
+      - name: Run CLI tests (stable)
+        run: cargo test
       - name: Build cargo-ferrojet (stable)
         run: cargo build --release
       - name: Build ferrojet-driver (nightly-2026-12-21)

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -83,30 +83,85 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         return 0;
     }
 
-    // Cache miss: execute rustc and record all emitted outputs + depfile dependencies.
-    let output = match Command::new(&effective_rustc)
-        .args(&final_args)
+    // Cache miss: execute rustc while streaming stdout/stderr in real time (so Cargo's
+    // `--json=artifacts` `.rmeta` pipelining notifications are never stalled) and teeing bytes
+    // into buffers for `cas::store_entry`.
+    let mut cmd = Command::new(&effective_rustc);
+    cmd.args(&final_args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(o) => o,
+        .stderr(Stdio::piped());
+    // Metadata-only checks (e.g. `cargo ferrojet check`) perform no codegen; skip recursive
+    // `global_asm!`/`naked_asm!` filesystem scans inside `ferrojet-driver`.
+    if has_custom_driver && is_metadata_only(&final_args) {
+        cmd.env_remove("FERROJET_CRANELIFT");
+        cmd.env_remove("FERROJET_FORCE_OPT0");
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("cargo-ferrojet: failed to spawn {effective_rustc}: {e}");
             return 1;
         }
     };
 
-    let _ = io::stdout().write_all(&output.stdout);
-    let _ = io::stderr().write_all(&output.stderr);
+    let mut child_stdout = child.stdout.take();
+    let mut child_stderr = child.stderr.take();
+    let mut captured_stdout = Vec::new();
+    let mut captured_stderr = Vec::new();
 
-    let code = output.status.code().unwrap_or(1);
+    std::thread::scope(|s| {
+        let out_handle = s.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stdout.take() {
+                let mut chunk = [0u8; 8192];
+                let mut dst = io::stdout().lock();
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = dst.write_all(&chunk[..n]);
+                    let _ = dst.flush();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            buf
+        });
+        let err_handle = s.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stderr.take() {
+                let mut chunk = [0u8; 8192];
+                let mut dst = io::stderr().lock();
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = dst.write_all(&chunk[..n]);
+                    let _ = dst.flush();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            buf
+        });
+        captured_stdout = out_handle.join().unwrap_or_default();
+        captured_stderr = err_handle.join().unwrap_or_default();
+    });
+
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cargo-ferrojet: failed waiting for {effective_rustc}: {e}");
+            return 1;
+        }
+    };
+
+    let code = status.code().unwrap_or(1);
     if code != 0 {
         return code;
     }
     record_stat("MISS", &final_args);
 
-    if let Some((dep_files, artifacts)) = collect_outputs_and_deps(&final_args, &target_root, &out_dir)
+    if let Some((dep_files, artifacts)) =
+        collect_outputs_and_deps(&final_args, &target_root, &out_dir)
         && let Some(dep_sig) = cas::hash_dep_list(&dep_files, norm_fn)
     {
         let norm_deps: Vec<String> = dep_files.iter().map(|p| norm_fn(p)).collect();
@@ -116,14 +171,18 @@ pub fn run_wrapper(args: &[String]) -> i32 {
             dep_sig: &dep_sig,
             norm_deps: &norm_deps,
             artifacts: &artifacts,
-            stdout: &output.stdout,
-            stderr: &output.stderr,
+            stdout: &captured_stdout,
+            stderr: &captured_stderr,
             target_root: &target_root,
             out_dir: &out_dir,
         });
         if std::env::var("FERROJET_LOG").as_deref() == Ok("1") {
             let krate = find_flag_value(&final_args, "--crate-name").unwrap_or("?");
-            eprintln!("[cargo-ferrojet] MISS {krate} ({} deps, {} outputs)", dep_files.len(), artifacts.len());
+            eprintln!(
+                "[cargo-ferrojet] MISS {krate} ({} deps, {} outputs)",
+                dep_files.len(),
+                artifacts.len()
+            );
         }
     }
 
@@ -135,7 +194,13 @@ fn should_passthrough(args: &[String]) -> bool {
         return true;
     }
     for a in args {
-        if a == "-vV" || a == "-V" || a == "--version" || a == "--print" || a.starts_with("--print=") || a == "-" {
+        if a == "-vV"
+            || a == "-V"
+            || a == "--version"
+            || a == "--print"
+            || a.starts_with("--print=")
+            || a == "-"
+        {
             return true;
         }
     }
@@ -148,7 +213,38 @@ fn should_passthrough(args: &[String]) -> bool {
 }
 
 fn has_brepro(args: &[String]) -> bool {
-    args.iter().any(|a| a.to_ascii_lowercase().contains("/brepro"))
+    args.iter()
+        .any(|a| a.to_ascii_lowercase().contains("/brepro"))
+}
+
+pub(crate) fn is_metadata_only(args: &[String]) -> bool {
+    let mut saw_emit = false;
+    let mut has_metadata = false;
+    let mut has_codegen = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let val = if let Some(v) = a.strip_prefix("--emit=") {
+            Some(v)
+        } else if a == "--emit" {
+            i += 1;
+            args.get(i).map(|s| s.as_str())
+        } else {
+            None
+        };
+        if let Some(v) = val {
+            saw_emit = true;
+            for part in v.split(',') {
+                match part {
+                    "metadata" => has_metadata = true,
+                    "link" | "obj" | "llvm-bc" | "llvm-ir" | "asm" | "mir" => has_codegen = true,
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    saw_emit && has_metadata && !has_codegen
 }
 
 fn wants_link(args: &[String]) -> bool {
@@ -292,7 +388,7 @@ pub(crate) fn compute_primary_key(
     out_dir: &Path,
 ) -> io::Result<String> {
     let mut h = Hasher::new();
-    h.update_str("ferrojet-v1");
+    h.update_str("ferrojet-v2");
     h.update_str(rustc_ver);
 
     let is_linking = wants_link(args);
@@ -302,7 +398,11 @@ pub(crate) fn compute_primary_key(
     while i < args.len() {
         let a = &args[i];
         // Skip incremental dir flag since clean-target builds differ here.
-        if a == "-C" && args.get(i + 1).is_some_and(|v| v.starts_with("incremental=")) {
+        if a == "-C"
+            && args
+                .get(i + 1)
+                .is_some_and(|v| v.starts_with("incremental="))
+        {
             i += 2;
             continue;
         }
@@ -353,21 +453,26 @@ pub(crate) fn compute_primary_key(
         i += 1;
     }
 
-    // Hash all relevant environment variables deterministically.
+    // Hash all relevant environment variables deterministically (case-normalized on Windows).
     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in std::env::vars() {
-        if k.starts_with("CARGO_FEATURE_")
-            || k.starts_with("CARGO_CFG_")
-            || k.starts_with("CARGO_PKG_")
-            || k == "RUSTFLAGS"
-            || k == "CARGO_ENCODED_RUSTFLAGS"
-            || k == "OPT_LEVEL"
-            || k == "DEBUG"
-            || k == "PROFILE"
-            || k == "TARGET"
-            || k == "HOST"
+        let key = if cfg!(windows) {
+            k.to_ascii_uppercase()
+        } else {
+            k
+        };
+        if key.starts_with("CARGO_FEATURE_")
+            || key.starts_with("CARGO_CFG_")
+            || key.starts_with("CARGO_PKG_")
+            || key == "RUSTFLAGS"
+            || key == "CARGO_ENCODED_RUSTFLAGS"
+            || key == "OPT_LEVEL"
+            || key == "DEBUG"
+            || key == "PROFILE"
+            || key == "TARGET"
+            || key == "HOST"
         {
-            env_map.insert(k, cas::norm_path(&v, target_root, out_dir));
+            env_map.insert(key, cas::norm_path(&v, target_root, out_dir));
         }
     }
     for (k, v) in env_map {
@@ -392,7 +497,11 @@ fn hash_dir_recursive(root: &Path, dir: &Path, h: &mut Hasher) -> io::Result<()>
     entries.sort_by_key(|e| e.file_name());
     for ent in entries {
         let p = ent.path();
-        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
         if p.is_dir() {
             hash_dir_recursive(root, &p, h)?;
         } else if p.is_file() {
@@ -473,11 +582,25 @@ fn collect_outputs_and_deps(
     }
 
     // Always include the crate root source file even if `.d` wasn't emitted.
-    if let Some(src) = args.iter().find(|a| a.ends_with(".rs") && Path::new(a.as_str()).is_file())
-        && !deps.contains(src)
+    // Resolve relative paths against `current_dir()` so they match `existing_dep_files`
+    // and avoid hashing the crate root twice.
+    if let Some(src) = args
+        .iter()
+        .find(|a| a.ends_with(".rs") && Path::new(a.as_str()).is_file())
     {
-        deps.push(src.clone());
-        deps.sort();
+        let src_path = Path::new(src.as_str());
+        let resolved = if src_path.is_absolute() {
+            src_path.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(src_path)
+        } else {
+            src_path.to_path_buf()
+        };
+        let norm_src = cas::normalize_lexical(&resolved.to_string_lossy());
+        if !deps.contains(&norm_src) {
+            deps.push(norm_src);
+            deps.sort();
+        }
     }
 
     // If we have zero input files tracked, refuse to cache (fail safe).

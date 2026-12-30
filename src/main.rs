@@ -30,7 +30,7 @@ fn print_usage() {
            cargo ferrojet run   [flags...] [cargo args...]\n\
            cargo ferrojet clippy [cargo args...]\n\
            cargo ferrojet status\n\
-           cargo ferrojet cache-prune\n\
+           cargo ferrojet cache-prune [--dry-run]\n\
            cargo ferrojet cache-clear\n\
          As RUSTC_WRAPPER: cargo-ferrojet <rustc> <args...>"
     );

@@ -31,8 +31,8 @@ extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rustc_data_structures::fx::FxIndexMap;
@@ -77,8 +77,20 @@ fn is_dep_args(args: &[String]) -> bool {
 fn is_non_x86_64_arch_path(path: &std::path::Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     const OTHER_ARCHES: &[&str] = &[
-        "aarch64", "arm64", "armv7", "arm.rs", "/arm/", "\\arm\\", "riscv", "wasm", "mips",
-        "s390x", "powerpc", "ppc64", "loongarch", "sparc",
+        "aarch64",
+        "arm64",
+        "armv7",
+        "arm.rs",
+        "/arm/",
+        "\\arm\\",
+        "riscv",
+        "wasm",
+        "mips",
+        "s390x",
+        "powerpc",
+        "ppc64",
+        "loongarch",
+        "sparc",
     ];
     OTHER_ARCHES.iter().any(|tok| lower.contains(tok))
 }
@@ -263,6 +275,8 @@ fn ferrojet_mir_borrowck<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Borrowc
         }
     }
     let ptr = *ORIG_MIR_BORROWCK.get().expect("orig mir_borrowck saved");
+    // SAFETY: `ptr` was captured once in `override_queries` from `providers.queries.mir_borrowck`,
+    // which has the exact `OrigMirBorrowck<'tcx>` function pointer ABI across lifetimes.
     let orig: OrigMirBorrowck<'tcx> = unsafe { std::mem::transmute(ptr) };
     orig(tcx, def_id)
 }
@@ -327,7 +341,11 @@ fn main() -> std::process::ExitCode {
     let skip_dep_bck = lazy && is_dep && !env_on("FERROJET_STRICT_BORROWCK");
     SKIP_DEP_BORROWCK.store(skip_dep_bck, Ordering::Relaxed);
 
-    if !is_probe && env_on("FERROJET_HINT_UNUSED") && is_dep && !has_flag(&args, "hint-mostly-unused") {
+    if !is_probe
+        && env_on("FERROJET_HINT_UNUSED")
+        && is_dep
+        && !has_flag(&args, "hint-mostly-unused")
+    {
         args.push("-Zhint-mostly-unused".to_string());
     }
 

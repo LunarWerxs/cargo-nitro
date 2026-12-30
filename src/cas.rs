@@ -10,7 +10,7 @@
 //!     .last_used
 //!     art/<idx>      (hard-linked artifact bytes)
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,6 +25,8 @@ pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MIN_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum interval between automatic opportunistic prunes during `store_entry`.
 const AUTO_PRUNE_INTERVAL_SECS: u64 = 60;
+const SECS_PER_DAY: u64 = 24 * 60 * 60;
+const WIN_LONG_PATH_THRESHOLD: usize = 240;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +60,112 @@ pub fn max_cache_bytes() -> u64 {
     DEFAULT_MAX_CACHE_BYTES
 }
 
+/// Returns the optional maximum entry age in seconds from `FERROJET_MAX_AGE_DAYS`.
+/// `0` or unset disables age-based eviction.
+pub fn max_cache_age_secs() -> Option<u64> {
+    let raw = std::env::var("FERROJET_MAX_AGE_DAYS").ok()?;
+    let days = raw.trim().parse::<u64>().ok()?;
+    if days == 0 {
+        None
+    } else {
+        Some(days.saturating_mul(SECS_PER_DAY))
+    }
+}
+
+/// Strip a Windows `\\?\` (or `//?/`) verbatim drive prefix while leaving `\\?\UNC\...` intact.
+pub fn strip_windows_verbatim(s: &str) -> &str {
+    let rest = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/"));
+    let Some(rest) = rest else {
+        return s;
+    };
+    if rest.len() >= 4
+        && (rest[..4].eq_ignore_ascii_case(r"UNC\") || rest[..4].eq_ignore_ascii_case("UNC/"))
+    {
+        return s;
+    }
+    let b = rest.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        rest
+    } else {
+        s
+    }
+}
+
+fn with_windows_long_path(p: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return p.to_path_buf();
+    }
+    let s = p.to_string_lossy();
+    if s.len() < WIN_LONG_PATH_THRESHOLD || s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return p.to_path_buf();
+    }
+    let back = s.replace('/', "\\");
+    if let Some(unc) = back.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{unc}"));
+    }
+    let b = back.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return PathBuf::from(format!(r"\\?\{back}"));
+    }
+    p.to_path_buf()
+}
+
+/// Purely lexical path normalization with zero filesystem I/O:
+/// strips Windows verbatim drive prefixes (preserving `\\?\UNC\`), normalizes separators to `/`,
+/// uppercases ASCII drive letters, and collapses `.` and `..` components.
+pub fn normalize_lexical(p: &str) -> String {
+    let stripped = strip_windows_verbatim(p).replace('\\', "/");
+    let (prefix, is_abs, body) = if let Some(rest) = stripped.strip_prefix("//?/UNC/") {
+        ("//?/UNC/".to_string(), true, rest)
+    } else if let Some(rest) = stripped.strip_prefix("//?/unc/") {
+        ("//?/UNC/".to_string(), true, rest)
+    } else if let Some(rest) = stripped.strip_prefix("//") {
+        ("//".to_string(), true, rest)
+    } else if stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        let drive = (stripped.as_bytes()[0] as char).to_ascii_uppercase();
+        let after = &stripped[2..];
+        if let Some(rest) = after.strip_prefix('/') {
+            (format!("{drive}:/"), true, rest)
+        } else {
+            (format!("{drive}:"), false, after)
+        }
+    } else if let Some(rest) = stripped.strip_prefix('/') {
+        ("/".to_string(), true, rest)
+    } else {
+        (String::new(), false, stripped.as_str())
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = stack.last()
+                    && *last != ".."
+                {
+                    stack.pop();
+                } else if !is_abs {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+
+    if stack.is_empty() {
+        if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix
+        }
+    } else {
+        format!("{prefix}{}", stack.join("/"))
+    }
+}
+
 fn read_last_used_secs(entry_dir: &Path) -> u64 {
     let marker = entry_dir.join(".last_used");
     if let Ok(s) = fs::read_to_string(&marker)
@@ -74,7 +182,10 @@ fn read_last_used_secs(entry_dir: &Path) -> u64 {
 }
 
 fn touch_last_used(entry_dir: &Path) {
-    let _ = fs::write(entry_dir.join(".last_used"), format!("{}\n", now_unix_secs()));
+    let _ = fs::write(
+        entry_dir.join(".last_used"),
+        format!("{}\n", now_unix_secs()),
+    );
 }
 
 #[derive(Clone, Debug)]
@@ -95,7 +206,8 @@ pub struct CacheStats {
 }
 
 fn windows_drive_letter(p: &Path) -> Option<char> {
-    let s = p.to_string_lossy();
+    let raw = p.to_string_lossy();
+    let s = strip_windows_verbatim(&raw);
     let b = s.as_bytes();
     if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
         Some((b[0] as char).to_ascii_uppercase())
@@ -142,7 +254,11 @@ pub fn default_cas_dir(target_hint: Option<&Path>) -> PathBuf {
 }
 
 pub fn primary_dir(cas_dir: &Path, primary_key: &str) -> PathBuf {
-    let prefix = if primary_key.len() >= 2 { &primary_key[..2] } else { "00" };
+    let prefix = if primary_key.len() >= 2 {
+        &primary_key[..2]
+    } else {
+        "00"
+    };
     cas_dir.join("entries").join(prefix).join(primary_key)
 }
 
@@ -206,43 +322,137 @@ pub fn is_sha256_hex(s: &str) -> bool {
 fn file_len_and_mtime_nanos(path: &Path) -> Option<(u64, u128)> {
     let meta = fs::metadata(path).ok()?;
     let len = meta.len();
-    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
     Some((len, mtime))
 }
 
-/// Link src -> dst if on same volume, otherwise copy atomically via temp file.
-pub fn hard_link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
+fn sibling_temp_path(dst: &Path, tag: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".to_string());
+    let file_name = format!(".{name}.{tag}-{pid}-{seq}");
+    match dst.parent() {
+        Some(parent) => parent.join(file_name),
+        None => PathBuf::from(file_name),
+    }
+}
+
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && dst.exists() => {
+            // Running executables or loaded proc-macro DLLs cannot be overwritten in place on
+            // Windows, but can be moved aside while mapped.
+            let old = sibling_temp_path(dst, "fj-old");
+            fs::rename(dst, &old)?;
+            match fs::rename(tmp, dst) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&old);
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    let _ = fs::rename(&old, dst);
+                    Err(rename_err)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn hard_link_or_copy_inner(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    let _ = fs::remove_file(dst);
-    if fs::hard_link(src, dst).is_ok() {
-        return Ok(());
+    let tmp = sibling_temp_path(dst, "fj-tmp");
+    if fs::hard_link(src, &tmp).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::copy(src, &tmp)?;
     }
-    let tmp = dst.with_extension(format!(
-        "fj-tmp-{}-{}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::copy(src, &tmp)?;
-    if let Err(e) = fs::rename(&tmp, dst) {
+    if let Err(e) = replace_file_atomic(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
 }
 
+/// Atomically link `src -> dst` via a sibling temp file + rename (or copy fallback across
+/// volumes). Never pre-deletes `dst`, moves locked Windows binaries aside on `PermissionDenied`,
+/// and retries with `\\?\` extended-length prefixes when paths exceed 240 chars on Windows.
+pub fn hard_link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    match hard_link_or_copy_inner(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if cfg!(windows) => {
+            let src_long = with_windows_long_path(src);
+            let dst_long = with_windows_long_path(dst);
+            if src_long != src || dst_long != dst {
+                hard_link_or_copy_inner(&src_long, &dst_long)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Compute a full-content digest of a sorted list of input file paths.
+/// Hashes files in parallel via `std::thread::scope` when `paths.len() > 4`.
 /// Returns None if any listed file no longer exists or cannot be read.
 pub fn hash_dep_list(paths: &[String], norm_fn: impl Fn(&str) -> String) -> Option<String> {
-    let mut h = Hasher::new();
-    for p in paths {
-        let path = Path::new(p);
-        if !path.is_file() {
-            return None;
+    let hashes: Vec<([u8; 32], u64)> = if paths.len() <= 4 {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let path = Path::new(p);
+            if !path.is_file() {
+                return None;
+            }
+            let mut fh = Hasher::new();
+            let len = fh.update_file(path).ok()?;
+            out.push((fh.finalize(), len));
         }
+        out
+    } else {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let workers = cpus.clamp(2, 8).min(paths.len());
+        let chunk_size = paths.len().div_ceil(workers);
+        let mut results: Vec<Option<([u8; 32], u64)>> = vec![None; paths.len()];
+        std::thread::scope(|s| {
+            for (chunk_paths, chunk_out) in
+                paths.chunks(chunk_size).zip(results.chunks_mut(chunk_size))
+            {
+                s.spawn(move || {
+                    for (p, slot) in chunk_paths.iter().zip(chunk_out.iter_mut()) {
+                        let path = Path::new(p);
+                        if !path.is_file() {
+                            return;
+                        }
+                        let mut fh = Hasher::new();
+                        if let Ok(len) = fh.update_file(path) {
+                            *slot = Some((fh.finalize(), len));
+                        } else {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        results.into_iter().collect::<Option<Vec<_>>>()?
+    };
+
+    let mut h = Hasher::new();
+    for (p, (digest, len)) in paths.iter().zip(hashes.iter()) {
         h.update_str(&norm_fn(p));
-        let len = h.update_file(path).ok()?;
+        h.update(digest);
         h.update(&len.to_le_bytes());
     }
     Some(h.finalize_hex())
@@ -286,6 +496,7 @@ pub fn find_and_restore(
             Ok(s) => s,
             Err(_) => continue,
         };
+        let strict_verify = std::env::var("FERROJET_STRICT_VERIFY").as_deref() == Ok("1");
         let mut ok = true;
         for (idx, line) in manifest.lines().enumerate() {
             let parts: Vec<&str> = line.split('\t').collect();
@@ -295,21 +506,33 @@ pub fn find_and_restore(
             }
             let norm_key = parts[0];
             let expected_hash = parts[1];
+            let Ok(expected_size) = parts[2].parse::<u64>() else {
+                ok = false;
+                break;
+            };
             let is_depfile = parts[3] == "1";
             let src = edir.join("art").join(idx.to_string());
-            if !src.is_file() {
+            let Ok(meta) = fs::metadata(&src) else {
+                ok = false;
+                break;
+            };
+            if !meta.is_file() || meta.len() != expected_size {
                 ok = false;
                 break;
             }
-            // Verify stored blob isn't corrupt or truncated.
-            if let Ok((got_hash, _)) = hash::hash_file_hex(&src) {
-                if got_hash != expected_hash {
+            // Entries are staged in `.tmp-*` and committed via atomic rename. Validate size by
+            // default so hard-link hits stay O(1); opt into full SHA-256 re-verification with
+            // `FERROJET_STRICT_VERIFY=1`.
+            if strict_verify {
+                if let Ok((got_hash, _)) = hash::hash_file_hex(&src) {
+                    if got_hash != expected_hash {
+                        ok = false;
+                        break;
+                    }
+                } else {
                     ok = false;
                     break;
                 }
-            } else {
-                ok = false;
-                break;
             }
             let dst = denorm_path_buf(norm_key, target_root, out_dir);
             if is_depfile {
@@ -433,7 +656,10 @@ pub fn store_entry(req: &StoreRequest<'_>) -> io::Result<()> {
     fs::write(stage_dir.join("manifest.tsv"), manifest)?;
     fs::write(stage_dir.join("stdout.bin"), norm_stdout)?;
     fs::write(stage_dir.join("stderr.bin"), norm_stderr)?;
-    fs::write(stage_dir.join(".last_used"), format!("{}\n", now_unix_secs()))?;
+    fs::write(
+        stage_dir.join(".last_used"),
+        format!("{}\n", now_unix_secs()),
+    )?;
 
     if final_dir.exists() {
         let _ = fs::remove_dir_all(&stage_dir);
@@ -480,13 +706,22 @@ pub fn normalize_text_paths(raw: &str, target_root: &Path, out_dir: &Path) -> St
     let mut s = raw.to_string();
     for (token, path) in [("<OUT>", out_dir), ("<TARGET>", target_root)] {
         let base = path.to_string_lossy();
-        let trimmed = base.trim_end_matches(['\\', '/']);
+        let trimmed = strip_windows_verbatim(base.trim_end_matches(['\\', '/']));
         if trimmed.is_empty() {
             continue;
         }
         let fwd = trimmed.replace('\\', "/");
         let bwd = trimmed.replace('/', "\\");
         let json_esc = bwd.replace('\\', "\\\\");
+        // On Windows, also match canonicalized `\\?\` verbatim forms (longest / most-escaped first).
+        if cfg!(windows) && !bwd.starts_with(r"\\") {
+            let verb_bwd = format!(r"\\?\{bwd}");
+            let verb_json = verb_bwd.replace('\\', "\\\\");
+            let verb_fwd = format!("//?/{fwd}");
+            s = replace_ascii_case_insensitive(&s, &verb_json, token);
+            s = replace_ascii_case_insensitive(&s, &verb_bwd, token);
+            s = replace_ascii_case_insensitive(&s, &verb_fwd, token);
+        }
         // Longest / most-escaped form first so `\\` is consumed before `\`.
         s = replace_ascii_case_insensitive(&s, &json_esc, token);
         if bwd != json_esc {
@@ -505,8 +740,14 @@ pub fn rewrite_depfile_paths(raw: &str, target_root: &Path, out_dir: &Path) -> S
     if !raw.contains("<OUT>") && !raw.contains("<TARGET>") {
         return raw.to_string();
     }
-    let out_fwd = out_dir.to_string_lossy().trim_end_matches(['\\', '/']).replace('\\', "/");
-    let target_fwd = target_root.to_string_lossy().trim_end_matches(['\\', '/']).replace('\\', "/");
+    let out_fwd = out_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .replace('\\', "/");
+    let target_fwd = target_root
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .replace('\\', "/");
     let mut out = String::with_capacity(raw.len() + 32);
     let mut rest = raw;
     while !rest.is_empty() {
@@ -554,7 +795,9 @@ pub fn rewrite_text_paths(raw: &str, target_root: &Path, out_dir: &Path) -> Stri
         } else {
             (out_trim, target_trim)
         };
-        let line = chunk.replace("<OUT>", rep_out).replace("<TARGET>", rep_target);
+        let line = chunk
+            .replace("<OUT>", rep_out)
+            .replace("<TARGET>", rep_target);
         result.push_str(&line);
     }
     result
@@ -593,15 +836,11 @@ fn strip_path_prefix_ci<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 pub fn norm_path(p: &str, target_root: &Path, out_dir: &Path) -> String {
-    let ps = p.replace('\\', "/");
-    let ts = target_root
-        .to_string_lossy()
-        .replace('\\', "/")
+    let ps = normalize_lexical(p);
+    let ts = normalize_lexical(&target_root.to_string_lossy())
         .trim_end_matches('/')
         .to_string();
-    let os = out_dir
-        .to_string_lossy()
-        .replace('\\', "/")
+    let os = normalize_lexical(&out_dir.to_string_lossy())
         .trim_end_matches('/')
         .to_string();
     if let Some(rest) = strip_path_prefix_ci(&ps, &os) {
@@ -658,7 +897,9 @@ pub fn stats(cas_dir: &Path) -> CacheStats {
                 st.total_entries += 1;
                 if let Ok(manifest) = fs::read_to_string(sub.path().join("manifest.tsv")) {
                     for line in manifest.lines() {
-                        if let Some(sz) = line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok()) {
+                        if let Some(sz) =
+                            line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok())
+                        {
                             st.total_bytes += sz;
                         }
                     }
@@ -677,18 +918,31 @@ pub fn clear(cas_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Evict least-recently-used CAS entries when total bytes exceed `max_bytes`,
-/// pruning down to 85% of `max_bytes` to avoid thrashing on every write.
-/// If `max_bytes == 0`, eviction is disabled. Returns `(removed_entries, freed_bytes)`.
-pub fn prune_to_limit(cas_dir: &Path, max_bytes: u64) -> io::Result<(usize, u64)> {
-    if max_bytes == 0 {
-        return Ok((0, 0));
-    }
+/// Plan for size-cap LRU and optional max-age TTL CAS eviction.
+#[derive(Debug, Default)]
+pub struct PrunePlan {
+    pub to_remove: Vec<(PathBuf, u64)>,
+    pub total_bytes: u64,
+    pub freed_bytes: u64,
+}
+
+/// Compute which CAS entries would be evicted for `max_bytes` (`0` = disabled) and `max_age_secs`
+/// (`None` or `Some(0)` = disabled) without deleting anything.
+pub fn plan_prune(
+    cas_dir: &Path,
+    max_bytes: u64,
+    max_age_secs: Option<u64>,
+) -> io::Result<PrunePlan> {
     let entries_root = cas_dir.join("entries");
     if !entries_root.is_dir() {
-        return Ok((0, 0));
+        return Ok(PrunePlan::default());
+    }
+    let max_age = max_age_secs.filter(|&a| a > 0);
+    if max_bytes == 0 && max_age.is_none() {
+        return Ok(PrunePlan::default());
     }
 
+    let now = now_unix_secs();
     let mut entries: Vec<(PathBuf, u64, u64)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
@@ -720,7 +974,8 @@ pub fn prune_to_limit(cas_dir: &Path, max_bytes: u64) -> io::Result<(usize, u64)
                 let mut sz: u64 = 0;
                 if let Ok(manifest) = fs::read_to_string(s_path.join("manifest.tsv")) {
                     for line in manifest.lines() {
-                        if let Some(v) = line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok()) {
+                        if let Some(v) = line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok())
+                        {
                             sz = sz.saturating_add(v);
                         }
                     }
@@ -732,23 +987,60 @@ pub fn prune_to_limit(cas_dir: &Path, max_bytes: u64) -> io::Result<(usize, u64)
         }
     }
 
-    if total_bytes <= max_bytes {
-        return Ok((0, 0));
-    }
-
-    let target_bytes = (max_bytes / 100) * 85 + ((max_bytes % 100) * 85) / 100;
     entries.sort_by_key(|(_, ts, _)| *ts);
 
+    let mut to_remove = Vec::new();
+    let mut kept = Vec::new();
+    let mut remaining = total_bytes;
+    let mut freed_bytes = 0u64;
+
+    // 1. Apply optional TTL eviction (saturating negative clock skew to 0).
+    for (dir, ts, sz) in entries {
+        if let Some(age_limit) = max_age
+            && now.saturating_sub(ts) > age_limit
+        {
+            remaining = remaining.saturating_sub(sz);
+            freed_bytes = freed_bytes.saturating_add(sz);
+            to_remove.push((dir, sz));
+        } else {
+            kept.push((dir, ts, sz));
+        }
+    }
+
+    // 2. Apply size-cap LRU eviction down to 85% to avoid thrashing on every write.
+    if max_bytes > 0 && remaining > max_bytes {
+        let target_bytes = (max_bytes / 100) * 85 + ((max_bytes % 100) * 85) / 100;
+        for (dir, _, sz) in kept {
+            if remaining <= target_bytes {
+                break;
+            }
+            remaining = remaining.saturating_sub(sz);
+            freed_bytes = freed_bytes.saturating_add(sz);
+            to_remove.push((dir, sz));
+        }
+    }
+
+    Ok(PrunePlan {
+        to_remove,
+        total_bytes,
+        freed_bytes,
+    })
+}
+
+/// Execute eviction for both `max_bytes` (`0` = disabled) and optional `max_age_secs`.
+/// Returns `(removed_entries, freed_bytes)`.
+pub fn prune_with_policy(
+    cas_dir: &Path,
+    max_bytes: u64,
+    max_age_secs: Option<u64>,
+) -> io::Result<(usize, u64)> {
+    let plan = plan_prune(cas_dir, max_bytes, max_age_secs)?;
     let mut removed = 0usize;
     let mut freed = 0u64;
-    for (dir, _, sz) in entries {
-        if total_bytes <= target_bytes {
-            break;
-        }
+    for (dir, sz) in plan.to_remove {
         if fs::remove_dir_all(&dir).is_ok() {
             removed += 1;
             freed = freed.saturating_add(sz);
-            total_bytes = total_bytes.saturating_sub(sz);
             // Best-effort cleanup of empty parent bucket / prefix dirs.
             if let Some(bucket) = dir.parent()
                 && fs::remove_dir(bucket).is_ok()
@@ -761,10 +1053,35 @@ pub fn prune_to_limit(cas_dir: &Path, max_bytes: u64) -> io::Result<(usize, u64)
     Ok((removed, freed))
 }
 
+/// Evict least-recently-used CAS entries when total bytes exceed `max_bytes`,
+/// pruning down to 85% of `max_bytes` to avoid thrashing on every write.
+/// Also enforces `FERROJET_MAX_AGE_DAYS` if configured. Returns `(removed_entries, freed_bytes)`.
+pub fn prune_to_limit(cas_dir: &Path, max_bytes: u64) -> io::Result<(usize, u64)> {
+    prune_with_policy(cas_dir, max_bytes, max_cache_age_secs())
+}
+
 /// Opportunistically run `prune_to_limit` at most once per `AUTO_PRUNE_INTERVAL_SECS`.
+/// Uses a non-blocking exclusive file lock on `<cas_dir>/.prune.lock` so concurrent wrapper
+/// processes immediately skip eviction instead of racing on directory walks.
 pub fn maybe_auto_prune(cas_dir: &Path) {
     let limit = max_cache_bytes();
-    if limit == 0 {
+    let max_age = max_cache_age_secs();
+    if limit == 0 && max_age.is_none() {
+        return;
+    }
+    if fs::create_dir_all(cas_dir).is_err() {
+        return;
+    }
+    let lock_path = cas_dir.join(".prune.lock");
+    let Ok(lock_file): io::Result<File> = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return;
+    };
+    if lock_file.try_lock().is_err() {
         return;
     }
     let marker = cas_dir.join(".last_prune");
@@ -776,5 +1093,5 @@ pub fn maybe_auto_prune(cas_dir: &Path) {
         return;
     }
     let _ = fs::write(&marker, format!("{now}\n"));
-    let _ = prune_to_limit(cas_dir, limit);
+    let _ = prune_with_policy(cas_dir, limit, max_age);
 }

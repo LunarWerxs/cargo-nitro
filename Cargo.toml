@@ -5,7 +5,6 @@ edition = "2024"
 license = "MIT"
 description = "Drop-in Rust build accelerator: zero-dependency SHA-256 build cache + Cranelift dev mode with automatic LLVM fallback"
 repository = "https://github.com/LunarWerxs/FerroJet"
-homepage = "https://github.com/LunarWerxs/FerroJet"
 readme = "README.md"
 keywords = ["cargo", "build", "cache", "cranelift", "compiler"]
 categories = ["development-tools::build-utils", "development-tools::cargo-plugins"]
@@ -18,3 +17,14 @@ opt-level = 3
 lto = "thin"
 codegen-units = 16
 strip = "symbols"
+
+[profile.gate]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

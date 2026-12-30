@@ -41,28 +41,50 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
             0
         }
         "cache-prune" => {
+            let dry_run = args.iter().any(|a| a == "--dry-run");
             let dir = cas::default_cas_dir(None);
             let cap = cas::max_cache_bytes();
-            match cas::prune_to_limit(&dir, cap) {
-                Ok((removed, freed)) => {
-                    let st = cas::stats(&dir);
-                    let cap_label = if cap == 0 {
-                        "unlimited".to_string()
-                    } else {
-                        format!("{:.2} GiB", cap as f64 / (1024.0 * 1024.0 * 1024.0))
-                    };
-                    println!(
-                        "cargo-ferrojet: pruned {} entries ({:.2} MiB freed), remaining {:.2} MiB / {}",
-                        removed,
-                        freed as f64 / (1024.0 * 1024.0),
-                        st.total_bytes as f64 / (1024.0 * 1024.0),
-                        cap_label,
-                    );
-                    0
+            let max_age = cas::max_cache_age_secs();
+            let cap_label = if cap == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{:.2} GiB", cap as f64 / (1024.0 * 1024.0 * 1024.0))
+            };
+            if dry_run {
+                match cas::plan_prune(&dir, cap, max_age) {
+                    Ok(plan) => {
+                        println!(
+                            "cargo-ferrojet (dry-run): would prune {} entries ({:.2} MiB freed), remaining {:.2} MiB / {}",
+                            plan.to_remove.len(),
+                            plan.freed_bytes as f64 / (1024.0 * 1024.0),
+                            plan.total_bytes.saturating_sub(plan.freed_bytes) as f64
+                                / (1024.0 * 1024.0),
+                            cap_label,
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("cargo-ferrojet: prune plan failed: {e}");
+                        1
+                    }
                 }
-                Err(e) => {
-                    eprintln!("cargo-ferrojet: prune failed: {e}");
-                    1
+            } else {
+                match cas::prune_with_policy(&dir, cap, max_age) {
+                    Ok((removed, freed)) => {
+                        let st = cas::stats(&dir);
+                        println!(
+                            "cargo-ferrojet: pruned {} entries ({:.2} MiB freed), remaining {:.2} MiB / {}",
+                            removed,
+                            freed as f64 / (1024.0 * 1024.0),
+                            st.total_bytes as f64 / (1024.0 * 1024.0),
+                            cap_label,
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("cargo-ferrojet: prune failed: {e}");
+                        1
+                    }
                 }
             }
         }
@@ -81,7 +103,9 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
         }
         "build" | "test" | "check" | "run" | "clippy" => run_cargo(subcmd, args),
         other => {
-            eprintln!("cargo-ferrojet: unknown subcommand '{other}' (expected build|test|check|run|clippy|status|cache-prune|cache-clear)");
+            eprintln!(
+                "cargo-ferrojet: unknown subcommand '{other}' (expected build|test|check|run|clippy|status|cache-prune|cache-clear)"
+            );
             2
         }
     }
@@ -179,10 +203,21 @@ fn has_toolchain(name: &str) -> bool {
     s.lines().any(|l| l.starts_with(name))
 }
 
-/// Resolve the real full `rustc` executable path via `rustup which` (with optional toolchain)
-/// or `PATH` lookup so `cas::rustc_version_digest` can stat the binary and populate the disk cache
-/// on both Windows and Linux.
+/// Resolve the real full `rustc` executable path via `RUSTC` env (when no explicit toolchain is
+/// requested), `rustup which`, or `PATH` lookup so `cas::rustc_version_digest` can stat the binary
+/// and populate the disk cache on both Windows and Linux.
 pub(crate) fn resolve_rustc_path(toolchain: Option<&str>) -> Option<PathBuf> {
+    if toolchain.is_none()
+        && let Some(env_rustc) = std::env::var_os("RUSTC")
+        && !env_rustc.is_empty()
+    {
+        let p = PathBuf::from(env_rustc);
+        let self_exe = std::env::current_exe().ok();
+        if p.is_file() && self_exe.as_deref() != Some(p.as_path()) {
+            return Some(p);
+        }
+    }
+
     let mut cmd = Command::new("rustup");
     cmd.arg("which");
     if let Some(tc) = toolchain {
@@ -208,6 +243,157 @@ pub(crate) fn resolve_rustc_path(toolchain: Option<&str>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn find_on_path(bin_name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_cargo_jobs(cargo_args: &[String], cpus: usize) -> usize {
+    let mut i = 0;
+    while i < cargo_args.len() {
+        let a = &cargo_args[i];
+        if a == "-j" || a == "--jobs" {
+            if let Some(v) = cargo_args.get(i + 1)
+                && let Ok(n) = v.trim().parse::<usize>()
+                && n > 0
+            {
+                return n;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("-j").or_else(|| a.strip_prefix("--jobs="))
+            && let Ok(n) = v.trim().parse::<usize>()
+            && n > 0
+        {
+            return n;
+        }
+        i += 1;
+    }
+    if let Ok(raw) = std::env::var("CARGO_BUILD_JOBS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    cpus
+}
+
+fn has_user_linker_override(cargo_args: &[String]) -> bool {
+    if cargo_args
+        .iter()
+        .any(|a| a.contains("linker=") || a.contains("linker =") || a.contains("-fuse-ld="))
+    {
+        return true;
+    }
+    for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+        if let Ok(val) = std::env::var(var)
+            && (val.contains("linker=") || val.contains("-fuse-ld="))
+        {
+            return true;
+        }
+    }
+    for (k, v) in std::env::vars() {
+        let upper = k.to_ascii_uppercase();
+        if upper.starts_with("CARGO_TARGET_") && upper.ends_with("_LINKER") && !v.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_target_flag(cargo_args: &[String]) -> bool {
+    cargo_args
+        .iter()
+        .any(|a| a == "--target" || a.starts_with("--target="))
+}
+
+fn append_rustflag(cmd: &mut Command, flag: &str) {
+    if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        if !encoded.contains(flag) {
+            let new_val = if encoded.is_empty() {
+                flag.to_string()
+            } else {
+                format!("{encoded}\x1f{flag}")
+            };
+            cmd.env("CARGO_ENCODED_RUSTFLAGS", new_val);
+        }
+        return;
+    }
+    let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+    if !flags.contains(flag) {
+        if !flags.is_empty() {
+            flags.push(' ');
+        }
+        flags.push_str(flag);
+    }
+    cmd.env("RUSTFLAGS", flags);
+}
+
+fn detect_windows_lld_link(toolchain: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = find_on_path("lld-link.exe") {
+        return Some(p);
+    }
+    let mut cmd = Command::new("rustc");
+    if let Some(tc) = toolchain {
+        cmd.arg(format!("+{tc}"));
+    }
+    let out = cmd.args(["--print", "sysroot"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let candidate = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join("x86_64-pc-windows-msvc")
+        .join("bin")
+        .join("gcc-ld")
+        .join("lld-link.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+fn maybe_inject_fast_linker(
+    cmd: &mut Command,
+    cargo_args: &[String],
+    toolchain: Option<&str>,
+    jobs: usize,
+) {
+    if std::env::var("FERROJET_LINKER")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
+    {
+        return;
+    }
+    if has_user_linker_override(cargo_args) || has_target_flag(cargo_args) {
+        return;
+    }
+    if cfg!(all(windows, target_env = "msvc")) && std::env::consts::ARCH == "x86_64" {
+        if let Some(lld) = detect_windows_lld_link(toolchain) {
+            let escaped = lld.to_string_lossy().replace('\\', "/");
+            cmd.arg("--config").arg(format!(
+                "target.x86_64-pc-windows-msvc.linker=\"{escaped}\""
+            ));
+        }
+    } else if cfg!(unix) {
+        if find_on_path("mold").is_some() {
+            append_rustflag(cmd, "-Clink-arg=-fuse-ld=mold");
+            if jobs > 1 && std::env::var("MOLD_JOBS").is_err() {
+                cmd.env("MOLD_JOBS", "1");
+            }
+        } else if find_on_path("ld.lld").is_some() {
+            append_rustflag(cmd, "-Clink-arg=-fuse-ld=lld");
+        }
+    }
 }
 
 /// Check if `Cargo.lock` (in `start_dir` or an ancestor directory) declares package
@@ -239,9 +425,15 @@ pub(crate) fn lock_text_has_package(content: &str, target_name: &str, target_ver
             name = None;
             version = None;
         } else if let Some(rest) = line.strip_prefix("name = ") {
-            name = rest.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+            name = rest
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'));
         } else if let Some(rest) = line.strip_prefix("version = ") {
-            version = rest.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+            version = rest
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'));
         }
     }
     name == Some(target_name) && version == Some(target_ver)
@@ -322,12 +514,24 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     }
 
     let resolved_driver = resolve_driver_path(driver.as_deref());
-    let resolved_nightly = resolve_nightly_toolchain();
+
+    // Defer spawning `rustup toolchain list` when stable/release is explicitly requested so
+    // non-nightly builds avoid unnecessary subprocess overhead.
+    let skip_nightly_probe = force_stable
+        || is_release
+        || (subcmd == "clippy" && !nightly_fast)
+        || (std::env::var("FERROJET_DEFAULT_STABLE").as_deref() == Ok("1") && !nightly_fast);
+    let resolved_nightly = if skip_nightly_probe {
+        None
+    } else {
+        resolve_nightly_toolchain()
+    };
 
     // Default dev builds to the fast-cold stack (ferrojet-driver + Cranelift + opt-level=0/debug=0
     // + -Zthreads) whenever both ferrojet-driver and a nightly toolchain are installed.
     // Pass `--stable` or `--release` (or set FERROJET_DEFAULT_STABLE=1) to stay on stock stable.
-    let explicit_mode = force_stable || is_release || nightly_fast || lazy || cranelift || driver.is_some();
+    let explicit_mode =
+        force_stable || is_release || nightly_fast || lazy || cranelift || driver.is_some();
     if !explicit_mode
         && subcmd != "clippy"
         && std::env::var("FERROJET_DEFAULT_STABLE").as_deref() != Ok("1")
@@ -348,9 +552,16 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
         }
     };
 
-    let mut cmd = Command::new("cargo");
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo_bin);
     let use_nightly = nightly_fast && !is_release && !force_stable && resolved_nightly.is_some();
-    let chosen_toolchain = resolved_nightly.clone().unwrap_or_else(|| "nightly".to_string());
+    let chosen_toolchain = resolved_nightly
+        .clone()
+        .unwrap_or_else(|| "nightly".to_string());
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let jobs = parse_cargo_jobs(&cargo_args, cpus);
 
     if use_nightly {
         cmd.arg(format!("+{chosen_toolchain}"));
@@ -422,10 +633,12 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             if fast_cold {
                 cmd.env("FERROJET_FORCE_OPT0", "1");
                 if std::env::var("FERROJET_THREADS").is_err() {
-                    let cpus = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4);
-                    let threads = (cpus / 4).clamp(4, 8);
+                    // Avoid oversubscribing CPUs when Cargo already runs many parallel crate jobs.
+                    let threads = if jobs >= cpus.div_ceil(2) {
+                        1
+                    } else {
+                        (cpus / jobs.max(1)).clamp(1, 8)
+                    };
                     cmd.env("FERROJET_THREADS", threads.to_string());
                 }
                 // Pass opt-level=0 / debug=0 at Cargo level so build scripts & cc see dev settings
@@ -443,7 +656,8 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
                 }
             }
             // Expose the nightly sysroot runtime library directory so `ferrojet-driver` can load
-            // `rustc_driver` on Windows (PATH), Linux (LD_LIBRARY_PATH), and macOS (DYLD_LIBRARY_PATH).
+            // `rustc_driver` on Windows (PATH), Linux (LD_LIBRARY_PATH), and macOS
+            // (`DYLD_FALLBACK_LIBRARY_PATH` to avoid dyld interposition overhead).
             if let Some(sysroot) = nightly_sysroot(&chosen_toolchain) {
                 let bin_dir = sysroot.join("bin");
                 let lib_dir = sysroot.join("lib");
@@ -453,7 +667,7 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
                     }
                 } else if cfg!(target_os = "macos") {
                     if lib_dir.is_dir() {
-                        prepend_env_path(&mut cmd, "DYLD_LIBRARY_PATH", &lib_dir);
+                        prepend_env_path(&mut cmd, "DYLD_FALLBACK_LIBRARY_PATH", &lib_dir);
                     }
                 } else if lib_dir.is_dir() {
                     prepend_env_path(&mut cmd, "LD_LIBRARY_PATH", &lib_dir);
@@ -463,14 +677,20 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             eprintln!("cargo-ferrojet: warning: ferrojet-driver not found; running stock rustc");
         }
     } else if use_nightly && cranelift {
-        let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-        if !flags.contains("codegen-backend") {
-            if !flags.is_empty() {
-                flags.push(' ');
-            }
-            flags.push_str("-Zcodegen-backend=cranelift");
+        let already_set = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+            .ok()
+            .is_some_and(|v| v.contains("codegen-backend"))
+            || std::env::var("RUSTFLAGS")
+                .ok()
+                .is_some_and(|v| v.contains("codegen-backend"));
+        if !already_set {
+            append_rustflag(&mut cmd, "-Zcodegen-backend=cranelift");
         }
-        cmd.env("RUSTFLAGS", flags);
+    }
+
+    if !is_release && !force_stable {
+        let tc_opt = use_nightly.then_some(chosen_toolchain.as_str());
+        maybe_inject_fast_linker(&mut cmd, &cargo_args, tc_opt, jobs);
     }
 
     let code = match cmd.status() {
