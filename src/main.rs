@@ -1,4 +1,5 @@
 mod cas;
+mod cc_wrapper;
 mod depfile;
 mod hash;
 mod launcher;
@@ -24,7 +25,7 @@ fn print_usage() {
     eprintln!(
         "cargo-ferrojet {VERSION} — drop-in Rust build accelerator (SHA-256 build cache + Cranelift dev mode)\n\
          Usage:\n\
-           cargo ferrojet build [--stable] [--fast-cold] [--lazy] [--cranelift] [--driver PATH] [--windows-trimmed PATH] [cargo args...]\n\
+           cargo ferrojet build [--stable] [--fast-cold] [--fast-release] [--lazy] [--cranelift] [--no-cc-cache] [--driver PATH] [--windows-trimmed PATH] [cargo args...]\n\
            cargo ferrojet test  [flags...] [cargo args...]\n\
            cargo ferrojet check [flags...] [cargo args...]\n\
            cargo ferrojet run   [flags...] [cargo args...]\n\
@@ -32,7 +33,8 @@ fn print_usage() {
            cargo ferrojet status\n\
            cargo ferrojet cache-prune [--dry-run]\n\
            cargo ferrojet cache-clear\n\
-         As RUSTC_WRAPPER: cargo-ferrojet <rustc> <args...>"
+         As RUSTC_WRAPPER: cargo-ferrojet <rustc> <args...>\n\
+         As CC wrapper:    cargo-ferrojet --cc-wrapper <compiler> <args...>"
     );
 }
 
@@ -56,10 +58,13 @@ fn main() {
         "--wrapper" => {
             std::process::exit(wrapper::run_wrapper(&args[1..]));
         }
+        "--cc-wrapper" => {
+            std::process::exit(cc_wrapper::run_cc_wrapper(&args[1..]));
+        }
         _ => {}
     }
 
-    // Auto-detect Cargo's RUSTC_WRAPPER invocation (first arg is rustc or clippy-driver/rustc-like path).
+    // Auto-detect Cargo's RUSTC_WRAPPER / cc-rs cachepot shim invocation.
     let first_lower = std::path::Path::new(&args[0])
         .file_name()
         .and_then(|s| s.to_str())
@@ -67,6 +72,9 @@ fn main() {
         .to_ascii_lowercase();
     if first_lower == "rustc" || first_lower == "rustc.exe" {
         std::process::exit(wrapper::run_wrapper(args));
+    }
+    if cc_wrapper::is_cc_compiler(&args[0]) {
+        std::process::exit(cc_wrapper::run_cc_wrapper(args));
     }
     if first_lower == "clippy-driver"
         || first_lower == "clippy-driver.exe"

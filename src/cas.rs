@@ -231,6 +231,9 @@ pub struct CacheStats {
     pub primary_buckets: usize,
     pub total_entries: usize,
     pub total_bytes: u64,
+    pub cc_entries: usize,
+    pub cc_bytes: u64,
+    pub thinlto_bytes: u64,
 }
 
 fn windows_drive_letter(p: &Path) -> Option<char> {
@@ -932,45 +935,90 @@ fn denorm_path_buf(p: &str, target_root: &Path, out_dir: &Path) -> PathBuf {
     PathBuf::from(denorm_path(p, target_root, out_dir))
 }
 
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.is_file() {
+                sum = sum.saturating_add(m.len());
+            } else if m.is_dir() {
+                sum = sum.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    sum
+}
+
 pub fn stats(cas_dir: &Path) -> CacheStats {
     let mut st = CacheStats::default();
     let entries_root = cas_dir.join("entries");
-    let Ok(prefixes) = fs::read_dir(entries_root) else {
-        return st;
-    };
-    for p in prefixes.flatten() {
-        let Ok(buckets) = fs::read_dir(p.path()) else {
-            continue;
-        };
-        for b in buckets.flatten() {
-            st.primary_buckets += 1;
-            let Ok(subs) = fs::read_dir(b.path()) else {
+    if let Ok(prefixes) = fs::read_dir(entries_root) {
+        for p in prefixes.flatten() {
+            let Ok(buckets) = fs::read_dir(p.path()) else {
                 continue;
             };
-            for sub in subs.flatten() {
-                if !sub.path().is_dir() {
+            for b in buckets.flatten() {
+                st.primary_buckets += 1;
+                let Ok(subs) = fs::read_dir(b.path()) else {
                     continue;
-                }
-                st.total_entries += 1;
-                if let Ok(manifest) = fs::read_to_string(sub.path().join("manifest.tsv")) {
-                    for line in manifest.lines() {
-                        if let Some(sz) =
-                            line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok())
-                        {
-                            st.total_bytes += sz;
+                };
+                for sub in subs.flatten() {
+                    if !sub.path().is_dir() {
+                        continue;
+                    }
+                    st.total_entries += 1;
+                    if let Ok(manifest) = fs::read_to_string(sub.path().join("manifest.tsv")) {
+                        for line in manifest.lines() {
+                            if let Some(sz) =
+                                line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok())
+                            {
+                                st.total_bytes += sz;
+                            }
                         }
                     }
                 }
             }
         }
     }
+    let cc_root = cas_dir.join("cc");
+    if let Ok(prefixes) = fs::read_dir(cc_root) {
+        for p in prefixes.flatten() {
+            let Ok(buckets) = fs::read_dir(p.path()) else {
+                continue;
+            };
+            for b in buckets.flatten() {
+                let bp = b.path();
+                if !bp.is_dir() {
+                    continue;
+                }
+                let name = b.file_name().to_string_lossy().to_string();
+                if name.starts_with(".tmp-") {
+                    continue;
+                }
+                st.cc_entries += 1;
+                if let Ok(meta) = fs::metadata(bp.join("out.obj")) {
+                    st.cc_bytes = st.cc_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    let thinlto_root = cas_dir.join("thinlto");
+    if thinlto_root.is_dir() {
+        st.thinlto_bytes = dir_size_bytes(&thinlto_root);
+    }
     st
 }
 
 pub fn clear(cas_dir: &Path) -> io::Result<()> {
-    let entries_root = cas_dir.join("entries");
-    if entries_root.exists() {
-        fs::remove_dir_all(entries_root)?;
+    for sub in ["entries", "cc", "thinlto"] {
+        let p = cas_dir.join(sub);
+        if p.exists() {
+            fs::remove_dir_all(p)?;
+        }
     }
     Ok(())
 }
@@ -991,7 +1039,8 @@ pub fn plan_prune(
     max_age_secs: Option<u64>,
 ) -> io::Result<PrunePlan> {
     let entries_root = cas_dir.join("entries");
-    if !entries_root.is_dir() {
+    let cc_root = cas_dir.join("cc");
+    if !entries_root.is_dir() && !cc_root.is_dir() {
         return Ok(PrunePlan::default());
     }
     let max_age = max_age_secs.filter(|&a| a > 0);
@@ -1004,20 +1053,61 @@ pub fn plan_prune(
     let mut to_remove: Vec<(PathBuf, u64)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    for p in fs::read_dir(&entries_root)?.flatten() {
-        let p_path = p.path();
-        if !p_path.is_dir() {
-            continue;
-        }
-        let Ok(buckets) = fs::read_dir(&p_path) else {
-            continue;
-        };
-        for b in buckets.flatten() {
-            let b_path = b.path();
-            if !b_path.is_dir() {
+    if entries_root.is_dir() {
+        for p in fs::read_dir(&entries_root)?.flatten() {
+            let p_path = p.path();
+            if !p_path.is_dir() {
                 continue;
             }
-            let Ok(subs) = fs::read_dir(&b_path) else {
+            let Ok(buckets) = fs::read_dir(&p_path) else {
+                continue;
+            };
+            for b in buckets.flatten() {
+                let b_path = b.path();
+                if !b_path.is_dir() {
+                    continue;
+                }
+                let Ok(subs) = fs::read_dir(&b_path) else {
+                    continue;
+                };
+                for sub in subs.flatten() {
+                    let s_path = sub.path();
+                    if !s_path.is_dir() {
+                        continue;
+                    }
+                    let name = sub.file_name().to_string_lossy().to_string();
+                    if name.starts_with(".tmp-") {
+                        let ts = read_last_used_secs(&s_path);
+                        if now.saturating_sub(ts) > STALE_TMP_AGE_SECS {
+                            to_remove.push((s_path, 0));
+                        }
+                        continue;
+                    }
+                    let mut sz: u64 = 0;
+                    if let Ok(manifest) = fs::read_to_string(s_path.join("manifest.tsv")) {
+                        for line in manifest.lines() {
+                            if let Some(v) =
+                                line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok())
+                            {
+                                sz = sz.saturating_add(v);
+                            }
+                        }
+                    }
+                    let ts = read_last_used_secs(&s_path);
+                    total_bytes = total_bytes.saturating_add(sz);
+                    entries.push((s_path, ts, sz));
+                }
+            }
+        }
+    }
+
+    if cc_root.is_dir() {
+        for p in fs::read_dir(&cc_root)?.flatten() {
+            let p_path = p.path();
+            if !p_path.is_dir() {
+                continue;
+            }
+            let Ok(subs) = fs::read_dir(&p_path) else {
                 continue;
             };
             for sub in subs.flatten() {
@@ -1033,15 +1123,9 @@ pub fn plan_prune(
                     }
                     continue;
                 }
-                let mut sz: u64 = 0;
-                if let Ok(manifest) = fs::read_to_string(s_path.join("manifest.tsv")) {
-                    for line in manifest.lines() {
-                        if let Some(v) = line.split('\t').nth(2).and_then(|s| s.parse::<u64>().ok())
-                        {
-                            sz = sz.saturating_add(v);
-                        }
-                    }
-                }
+                let sz = fs::metadata(s_path.join("out.obj"))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 let ts = read_last_used_secs(&s_path);
                 total_bytes = total_bytes.saturating_add(sz);
                 entries.push((s_path, ts, sz));

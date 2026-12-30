@@ -9,8 +9,10 @@ A drop-in Rust build accelerator: a zero-dependency SHA-256 build cache plus an 
 [![Release](https://img.shields.io/github/v/release/LunarWerxs/FerroJet?color=f97316)](https://github.com/LunarWerxs/FerroJet/releases) [![CI](https://github.com/LunarWerxs/FerroJet/actions/workflows/ci.yml/badge.svg)](https://github.com/LunarWerxs/FerroJet/actions/workflows/ci.yml) [![Stars](https://img.shields.io/github/stars/LunarWerxs/FerroJet?color=f6b02e)](https://github.com/LunarWerxs/FerroJet/stargazers) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Discord](https://img.shields.io/badge/Discord-join_the_community-5865F2?logo=discord&logoColor=white)](https://discord.gg/PsWpeNUzhk)
 
 ```bash
-cargo ferrojet build      # fast dev build + SHA-256 cache
-cargo ferrojet test       # cached & accelerated test runs
+cargo ferrojet build                 # fast dev build + SHA-256 cache + C/C++ cache
+cargo ferrojet build --fast-release  # tiered release build (hot ThinLTO + lld cache, cold deps -Os)
+cargo ferrojet check                 # fast check with sibling body stubbing
+cargo ferrojet test                  # cached & accelerated test runs
 ```
 
 ## TL;DR
@@ -106,15 +108,16 @@ Pass `--stable` or `--release` (or set `FERROJET_DEFAULT_STABLE=1`) to run stock
 | Command | Purpose |
 | --- | --- |
 | `cargo ferrojet build [flags] [cargo args...]` | Build with cache (+ fast cold dev mode when driver is installed) |
+| `cargo ferrojet build --fast-release [cargo args...]` | Tiered release build: hot workspace crates use `linker-plugin-lto` + `lld` ThinLTO cache; cold deps use `-Os` + `embed-bitcode=no` (stable Rust) |
 | `cargo ferrojet test [flags] [cargo args...]` | Test with cache (+ fast cold dev mode when driver is installed) |
-| `cargo ferrojet check [flags] [cargo args...]` | Check with cache |
+| `cargo ferrojet check [flags] [cargo args...]` | Check with cache + sibling concrete body stubbing (when driver is installed) |
 | `cargo ferrojet run [flags] [cargo args...]` | Build and run with cache |
 | `cargo ferrojet clippy [cargo args...]` | Run Clippy (`clippy-driver` passes through cleanly) |
-| `cargo ferrojet status` | Show cache path, size, cap, driver, and detected nightly toolchain |
-| `cargo ferrojet cache-prune` | Enforce the configured disk cap immediately |
-| `cargo ferrojet cache-clear` | Delete all cached entries |
+| `cargo ferrojet status` | Show Rust CAS, C/C++ CAS, ThinLTO cache size, cap, driver, and detected nightly toolchain |
+| `cargo ferrojet cache-prune` | Enforce the configured disk cap immediately (across Rust and C/C++ CAS) |
+| `cargo ferrojet cache-clear` | Delete all cached entries (Rust CAS, C/C++ CAS, and ThinLTO cache) |
 
-Flags: `--stable`, `--fast-cold`, `--lazy`, `--cranelift`, `--driver <PATH>`, `--windows-trimmed <PATH>`.
+Flags: `--stable`, `--fast-cold`, `--fast-release`, `--lazy`, `--cranelift`, `--no-cc-cache`, `--driver <PATH>`, `--windows-trimmed <PATH>`.
 
 </details>
 
@@ -136,7 +139,14 @@ Flags: `--stable`, `--fast-cold`, `--lazy`, `--cranelift`, `--driver <PATH>`, `-
 | `FERROJET_STRICT_BORROWCK` | `0` | Set to `1` to keep borrow checking on third-party dependencies |
 | `FERROJET_LOG` | `0` | Set to `1` to print cache `HIT`/`MISS` and driver timings to stderr |
 | `FERROJET_LOG_LLVM` | `0` | Set to `1` to log which crates fell back from Cranelift to LLVM |
-| `FERROJET_STATS_FILE` | unset | Append `HIT`/`MISS <crate>` lines to a file |
+| `FERROJET_FAST_RELEASE` | `0` | Set to `1` to enable tiered `--fast-release` (hot ThinLTO + `lld` cache, cold deps `-Os` no-LTO) |
+| `FERROJET_HOT_CRATES` | unset | Comma-separated third-party crate names to promote into the hot ThinLTO tier |
+| `FERROJET_COLD_OPT` | `s` | Optimization level for cold third-party deps under `--fast-release` (`0\|1\|2\|3\|s\|z`) |
+| `FERROJET_LTO_O0` | `0` | Set to `1` to pass `/opt:lldlto=0` / `--lto-O0` when linking helper binaries under `--fast-release` |
+| `FERROJET_CC_CACHE` | `1` | Set to `0` to disable automatic C/C++ `build.rs` (`cc-rs`) caching |
+| `FERROJET_EARLY_CUTOFF` | `1` (driver) | Set to `0` to disable interface-only SVH early cutoff on debug workspace `rlib` crates |
+| `FERROJET_STUB_CHECK` | `1` (driver) | Set to `0` to disable sibling concrete body stubbing during `cargo ferrojet check` |
+| `FERROJET_STATS_FILE` | unset | Append `HIT`/`MISS`/`CC-HIT`/`CC-MISS <name>` lines to a file |
 | `FERROJET_WINDOWS_TRIMMED` | unset | Optional path to a trimmed `windows 0.62.2` crate directory |
 
 </details>

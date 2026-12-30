@@ -29,11 +29,14 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
                 None => "not installed (caching runs on stable Rust)".to_string(),
             };
             println!(
-                "cargo-ferrojet CAS: {}\n  primary keys:      {}\n  stored entries:    {}\n  stored bytes:      {:.2} MiB\n  max cap:           {}\n  ferrojet-driver:   {}\n  nightly toolchain: {}",
+                "cargo-ferrojet CAS: {}\n  primary keys:      {}\n  stored entries:    {}\n  stored bytes:      {:.2} MiB\n  cc entries:        {} ({:.2} MiB)\n  thinlto cache:     {:.2} MiB\n  max cap:           {}\n  ferrojet-driver:   {}\n  nightly toolchain: {}",
                 dir.display(),
                 st.primary_buckets,
                 st.total_entries,
                 st.total_bytes as f64 / (1024.0 * 1024.0),
+                st.cc_entries,
+                st.cc_bytes as f64 / (1024.0 * 1024.0),
+                st.thinlto_bytes as f64 / (1024.0 * 1024.0),
                 cap_label,
                 driver_status,
                 nightly_status,
@@ -467,12 +470,81 @@ fn append_env_path(cmd: &mut Command, var: &str, dir: &Path) {
     }
 }
 
+/// Hard-link (or copy) `self_exe` to `<cas_dir>/bin/cachepot[.exe]` so `cc-rs` recognizes
+/// `RUSTC_WRAPPER` and automatically routes C/C++ `build.rs` compiles through FerroJet's CAS
+/// while preserving `vswhere`/`vcvars` MSVC auto-discovery.
+fn ensure_cachepot_shim(self_exe: &Path, cas_dir: &Path) -> Option<PathBuf> {
+    let shim_name = if cfg!(windows) {
+        "cachepot.exe"
+    } else {
+        "cachepot"
+    };
+    let shim_path = cas_dir.join("bin").join(shim_name);
+    if let (Ok(sm), Ok(dm)) = (std::fs::metadata(self_exe), std::fs::metadata(&shim_path))
+        && sm.len() == dm.len()
+        && sm.modified().ok() == dm.modified().ok()
+    {
+        return Some(shim_path);
+    }
+    if cas::hard_link_or_copy(self_exe, &shim_path).is_ok() {
+        return Some(shim_path);
+    }
+    None
+}
+
+fn detect_windows_rust_lld(toolchain: Option<&str>) -> Option<PathBuf> {
+    let mut cmd = Command::new("rustc");
+    if let Some(tc) = toolchain {
+        cmd.arg(format!("+{tc}"));
+    }
+    let out = cmd.args(["--print", "sysroot"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let candidate = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join("x86_64-pc-windows-msvc")
+        .join("bin")
+        .join("rust-lld.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+fn find_bundled_unix_lld(toolchain: Option<&str>) -> Option<PathBuf> {
+    let mut cmd = Command::new("rustc");
+    if let Some(tc) = toolchain {
+        cmd.arg(format!("+{tc}"));
+    }
+    let out = cmd.args(["--print", "sysroot"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let host_dir = sysroot.join("lib").join("rustlib");
+    if let Ok(rd) = std::fs::read_dir(host_dir) {
+        for ent in rd.flatten() {
+            let cand = ent.path().join("bin").join("gcc-ld").join("ld.lld");
+            if cand.is_file() {
+                return Some(cand);
+            }
+            let cand2 = ent.path().join("bin").join("rust-lld");
+            if cand2.is_file() {
+                return Some(cand2);
+            }
+        }
+    }
+    find_on_path("ld.lld")
+}
+
 fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     let mut nightly_fast = false;
     let mut fast_cold = false;
+    let mut fast_release = std::env::var("FERROJET_FAST_RELEASE").as_deref() == Ok("1");
     let mut force_stable = false;
     let mut lazy = false;
     let mut cranelift = false;
+    let mut no_cc_cache = std::env::var("FERROJET_CC_CACHE").as_deref() == Ok("0");
     let mut driver: Option<String> = None;
     let mut windows_trimmed: Option<PathBuf> = std::env::var("FERROJET_WINDOWS_TRIMMED")
         .ok()
@@ -485,6 +557,11 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--stable" => force_stable = true,
+            "--fast-release" => {
+                fast_release = true;
+                is_release = true;
+            }
+            "--no-cc-cache" => no_cc_cache = true,
             "--fast-cold" => {
                 fast_cold = true;
                 lazy = true;
@@ -519,6 +596,14 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             _ => cargo_args.push(args[i].clone()),
         }
         i += 1;
+    }
+
+    if fast_release
+        && !cargo_args
+            .iter()
+            .any(|a| a == "--release" || a == "--profile" || a.starts_with("--profile="))
+    {
+        cargo_args.push("--release".to_string());
     }
 
     let resolved_driver = resolve_driver_path(driver.as_deref());
@@ -560,20 +645,24 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
         }
     };
 
-    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut cmd = Command::new(cargo_bin);
     let use_nightly = nightly_fast && !is_release && !force_stable && resolved_nightly.is_some();
     let chosen_toolchain = resolved_nightly
         .clone()
         .unwrap_or_else(|| "nightly".to_string());
+    let mut cmd = if use_nightly {
+        // Always route `+{toolchain}` through the `rustup` proxy (or `rustup run`) because
+        // `CARGO` may point directly at a toolchain's `cargo.exe` inside cargo subcommands/tests.
+        let mut c = Command::new("rustup");
+        c.arg("run").arg(&chosen_toolchain).arg("cargo");
+        c
+    } else {
+        let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        Command::new(cargo_bin)
+    };
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
     let jobs = parse_cargo_jobs(&cargo_args, cpus);
-
-    if use_nightly {
-        cmd.arg(format!("+{chosen_toolchain}"));
-    }
 
     cmd.arg(subcmd);
 
@@ -600,7 +689,44 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     }
 
     cmd.args(&cargo_args);
-    cmd.env("RUSTC_WRAPPER", &self_exe);
+    let cas_dir_for_shim = cas::default_cas_dir(None);
+    let wrapper_exe = if !no_cc_cache {
+        ensure_cachepot_shim(&self_exe, &cas_dir_for_shim).unwrap_or_else(|| self_exe.clone())
+    } else {
+        cmd.env("FERROJET_CC_CACHE", "0");
+        self_exe.clone()
+    };
+    cmd.env("RUSTC_WRAPPER", &wrapper_exe);
+
+    if fast_release && is_release {
+        cmd.env("FERROJET_FAST_RELEASE", "1");
+        let lld_path = if cfg!(all(windows, target_env = "msvc")) {
+            detect_windows_rust_lld(None).or_else(|| detect_windows_lld_link(None))
+        } else {
+            find_bundled_unix_lld(None)
+        };
+        if let Some(lld) = lld_path {
+            let thinlto_dir = cas_dir_for_shim.join("thinlto");
+            let _ = std::fs::create_dir_all(&thinlto_dir);
+            cmd.env("FERROJET_THINLTO_CACHE_DIR", &thinlto_dir);
+            if !has_user_linker_override(&cargo_args) && !has_target_flag(&cargo_args) {
+                if cfg!(all(windows, target_env = "msvc")) && std::env::consts::ARCH == "x86_64" {
+                    let escaped = lld.to_string_lossy().replace('\\', "/");
+                    cmd.arg("--config").arg(format!(
+                        "target.x86_64-pc-windows-msvc.linker=\"{escaped}\""
+                    ));
+                } else if cfg!(unix) {
+                    let escaped = lld.to_string_lossy();
+                    append_rustflag(&mut cmd, &format!("-Clink-arg=--ld-path={escaped}"));
+                }
+            }
+        } else {
+            eprintln!(
+                "cargo-ferrojet: warning: matching lld not found; --fast-release falling back to -C lto=thin without ThinLTO cache"
+            );
+            cmd.env_remove("FERROJET_THINLTO_CACHE_DIR");
+        }
+    }
 
     // Precompute `rustc -vV` digest once in the launcher so child wrapper invocations
     // never spawn `rustc -vV` per crate across large workspaces.
@@ -637,6 +763,24 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             }
             if cranelift {
                 cmd.env("FERROJET_CRANELIFT", "1");
+            }
+            if std::env::var("FERROJET_EARLY_CUTOFF").as_deref() != Ok("0") {
+                cmd.env("FERROJET_EARLY_CUTOFF", "1");
+                // Early cutoff + CAS replaces Cargo's per-crate incremental dir and avoids
+                // rustc `verify_ich` panics when an upstream crate keeps the same interface SVH.
+                cmd.env("CARGO_INCREMENTAL", "0");
+            }
+            if subcmd == "check" && std::env::var("FERROJET_STUB_CHECK").as_deref() != Ok("0") {
+                let marker = std::env::var_os("CARGO_TARGET_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("target"))
+                    .join(".ferrojet-last-check");
+                if let Ok(raw) = std::fs::read_to_string(&marker)
+                    && raw.trim().parse::<u128>().is_ok()
+                {
+                    cmd.env("FERROJET_STUB_CHECK", "1");
+                    cmd.env("FERROJET_CHECK_SINCE_NANOS", raw.trim());
+                }
             }
             if fast_cold {
                 cmd.env("FERROJET_FORCE_OPT0", "1");
@@ -708,6 +852,21 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
             1
         }
     };
+    if code == 0
+        && subcmd == "check"
+        && use_custom_driver
+        && std::env::var("FERROJET_STUB_CHECK").as_deref() != Ok("0")
+    {
+        let tgt = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target"));
+        let _ = std::fs::create_dir_all(&tgt);
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let _ = std::fs::write(tgt.join(".ferrojet-last-check"), format!("{now_nanos}\n"));
+    }
     cas::maybe_auto_prune(&cas::default_cas_dir(None));
     code
 }

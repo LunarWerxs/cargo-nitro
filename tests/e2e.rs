@@ -328,3 +328,466 @@ fn wrapper_works_with_cargo_incremental_enabled() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn e2e_fast_release_tiered_and_thinlto_cache() {
+    let root = temp_dir("fast-release");
+    let cas_dir = root.join("cas");
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("lib_a").join("src")).unwrap();
+    fs::create_dir_all(ws.join("app").join("src")).unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"lib_a\", \"app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_a").join("Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_a").join("src").join("lib.rs"),
+        "pub fn compute(x: i32) -> i32 { x.wrapping_mul(3).wrapping_add(1) }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app").join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app").join("src").join("main.rs"),
+        "fn main() { println!(\"{}\", lib_a::compute(10)); }\n",
+    )
+    .unwrap();
+
+    let wrapper = bin_path();
+    let run_rel = |target_name: &str| {
+        let tdir = root.join(target_name);
+        let out = std::process::Command::new(&wrapper)
+            .current_dir(&ws)
+            .args(["build", "--fast-release", "--workspace"])
+            .env("CARGO_TARGET_DIR", &tdir)
+            .env("FERROJET_CAS_DIR", &cas_dir)
+            .env("FERROJET_LOG", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fast-release ({target_name}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let bin = tdir
+            .join("release")
+            .join(if cfg!(windows) { "app.exe" } else { "app" });
+        let run_out = std::process::Command::new(bin).output().unwrap();
+        assert!(run_out.status.success());
+        (
+            String::from_utf8_lossy(&run_out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    let (v1, log1) = run_rel("t1");
+    assert_eq!(v1, "31");
+    assert!(log1.contains("MISS lib_a"), "expected MISS lib_a:\n{log1}");
+    assert!(log1.contains("MISS app"), "expected MISS app:\n{log1}");
+
+    // ThinLTO cache directory must exist and contain at least one cached object.
+    let thinlto_dir = cas_dir.join("thinlto");
+    assert!(thinlto_dir.is_dir(), "thinlto cache dir missing");
+    let has_cache_files = fs::read_dir(&thinlto_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("llvmcache-"));
+    assert!(has_cache_files, "expected llvmcache-* files in thinlto dir");
+
+    // Clean target t2 must hit CAS for both crates.
+    let (v2, log2) = run_rel("t2");
+    assert_eq!(v2, "31");
+    assert!(log2.contains("HIT  lib_a"), "expected HIT lib_a:\n{log2}");
+    assert!(log2.contains("HIT  app"), "expected HIT app:\n{log2}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_cc_wrapper_caches_c_compile_and_invalidates_on_header_edit() {
+    let root = temp_dir("cc-e2e");
+    let cas_dir = root.join("cas");
+    let src_dir = root.join("cproj");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("val.h"), "#define MAGIC 11\n").unwrap();
+    fs::write(
+        src_dir.join("unit.c"),
+        "#include \"val.h\"\nint get_magic(void) { return MAGIC; }\n",
+    )
+    .unwrap();
+
+    // Find a working C compiler on the host (gcc/clang or MSVC cl.exe).
+    type ArgsBuilder<'a> = Box<dyn Fn(&PathBuf) -> Vec<String> + 'a>;
+    let (compiler, args_for): (&str, ArgsBuilder<'_>) = if cfg!(windows) {
+        if std::process::Command::new("cl.exe")
+            .arg("/?")
+            .output()
+            .is_ok()
+        {
+            (
+                "cl.exe",
+                Box::new(|obj: &PathBuf| {
+                    vec![
+                        "/nologo".to_string(),
+                        "/O2".to_string(),
+                        "/Z7".to_string(),
+                        "/c".to_string(),
+                        format!("/Fo{}", obj.display()),
+                        src_dir.join("unit.c").to_string_lossy().to_string(),
+                    ]
+                }),
+            )
+        } else if std::process::Command::new("clang")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            (
+                "clang",
+                Box::new(|obj: &PathBuf| {
+                    vec![
+                        "-O2".to_string(),
+                        "-c".to_string(),
+                        "-o".to_string(),
+                        obj.to_string_lossy().to_string(),
+                        src_dir.join("unit.c").to_string_lossy().to_string(),
+                    ]
+                }),
+            )
+        } else {
+            eprintln!("skipping e2e_cc_wrapper: neither cl.exe nor clang on PATH");
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+    } else {
+        (
+            "cc",
+            Box::new(|obj: &PathBuf| {
+                vec![
+                    "-O2".to_string(),
+                    "-c".to_string(),
+                    "-o".to_string(),
+                    obj.to_string_lossy().to_string(),
+                    src_dir.join("unit.c").to_string_lossy().to_string(),
+                ]
+            }),
+        )
+    };
+
+    let wrapper = bin_path();
+    let run_cc = |obj_name: &str| {
+        let obj = root.join(obj_name);
+        let out = std::process::Command::new(&wrapper)
+            .arg("--cc-wrapper")
+            .arg(compiler)
+            .args(args_for(&obj))
+            .env("FERROJET_CAS_DIR", &cas_dir)
+            .env("FERROJET_LOG", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cc-wrapper failed ({obj_name}):\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(obj.is_file(), "expected output obj at {}", obj.display());
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+
+    let log1 = run_cc("u1.obj");
+    assert!(log1.contains("CC-MISS unit.c"), "expected CC-MISS:\n{log1}");
+
+    let log2 = run_cc("u2.obj");
+    assert!(log2.contains("CC-HIT  unit.c"), "expected CC-HIT:\n{log2}");
+
+    // Header edit must invalidate preprocessor-keyed cache entry.
+    fs::write(src_dir.join("val.h"), "#define MAGIC 99\n").unwrap();
+    let log3 = run_cc("u3.obj");
+    assert!(
+        log3.contains("CC-MISS unit.c"),
+        "expected CC-MISS after header edit:\n{log3}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_early_cutoff_skips_downstream_on_body_edit_and_catches_sig_edit() {
+    let driver_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("driver")
+        .join("target")
+        .join("release")
+        .join(if cfg!(windows) {
+            "ferrojet-driver.exe"
+        } else {
+            "ferrojet-driver"
+        });
+    if !driver_path.is_file() {
+        eprintln!(
+            "skipping early cutoff e2e: driver not built at {}",
+            driver_path.display()
+        );
+        return;
+    }
+
+    let root = temp_dir("early-cutoff");
+    let cas_dir = root.join("cas");
+    let tdir = root.join("target");
+    let ws = root.join("ws");
+
+    fs::create_dir_all(ws.join("lib_a").join("src")).unwrap();
+    fs::create_dir_all(ws.join("lib_b").join("src")).unwrap();
+    fs::create_dir_all(ws.join("app_bin").join("src")).unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"lib_a\", \"lib_b\", \"app_bin\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_a").join("Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_a").join("src").join("lib.rs"),
+        "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n\n\
+         #[inline]\n\
+         pub fn inl(x: i32) -> i32 { x * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_b").join("Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("lib_b").join("src").join("lib.rs"),
+        "pub fn run(x: i32) -> i32 { lib_a::compute(x) + lib_a::inl(x) }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_bin").join("Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib_b = { path = \"../lib_b\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_bin").join("src").join("main.rs"),
+        "fn main() { println!(\"{}\", lib_b::run(10)); }\n",
+    )
+    .unwrap();
+
+    let wrapper = bin_path();
+    let run_build = || {
+        let out = std::process::Command::new(&wrapper)
+            .current_dir(&ws)
+            .args([
+                "build",
+                "--workspace",
+                "--fast-cold",
+                "--driver",
+                &driver_path.to_string_lossy(),
+            ])
+            .env("CARGO_TARGET_DIR", &tdir)
+            .env("FERROJET_CAS_DIR", &cas_dir)
+            .env("FERROJET_EARLY_CUTOFF", "1")
+            .env("FERROJET_LOG", "1")
+            .output()
+            .unwrap();
+        let stdout_val = if out.status.success() {
+            let bin = tdir.join("debug").join(if cfg!(windows) {
+                "app_bin.exe"
+            } else {
+                "app_bin"
+            });
+            let r = std::process::Command::new(bin).output().unwrap();
+            assert!(r.status.success());
+            String::from_utf8_lossy(&r.stdout).trim().to_string()
+        } else {
+            String::new()
+        };
+        (
+            out.status.success(),
+            stdout_val,
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    // 1. Cold build: compute(10)=11, inl(10)=20 -> 31.
+    let (ok1, v1, log1) = run_build();
+    assert!(ok1, "cold build failed:\n{log1}");
+    assert_eq!(v1, "31");
+    assert!(log1.contains("MISS lib_a"), "log1:\n{log1}");
+    assert!(log1.contains("MISS lib_b"), "log1:\n{log1}");
+
+    // 2. Edit concrete function body in lib_a (adding lines + local binding).
+    // lib_a MUST MISS, lib_b MUST HIT (early cutoff!), app_bin MUST relink with 0 E0460 -> 41.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(
+        ws.join("lib_a").join("src").join("lib.rs"),
+        "pub fn compute(x: i32) -> i32 {\n    let bonus = 10;\n    let tmp = x + 1;\n    tmp + bonus\n}\n\n\
+         #[inline]\n\
+         pub fn inl(x: i32) -> i32 { x * 2 }\n",
+    )
+    .unwrap();
+    let (ok2, v2, log2) = run_build();
+    assert!(ok2, "body-edit rebuild failed:\n{log2}");
+    assert_eq!(v2, "41", "wrong output on body edit:\n{log2}");
+    assert!(log2.contains("MISS lib_a"), "expected MISS lib_a:\n{log2}");
+    assert!(
+        log2.contains("HIT  lib_b"),
+        "expected EARLY CUTOFF HIT lib_b:\n{log2}"
+    );
+    assert!(
+        !log2.contains("E0460"),
+        "must not emit E0460 mismatch:\n{log2}"
+    );
+
+    // 3. Edit #[inline] body -> lib_b MUST MISS (no stale inlined code) -> 51.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(
+        ws.join("lib_a").join("src").join("lib.rs"),
+        "pub fn compute(x: i32) -> i32 {\n    let bonus = 10;\n    let tmp = x + 1;\n    tmp + bonus\n}\n\n\
+         #[inline]\n\
+         pub fn inl(x: i32) -> i32 { x * 3 }\n",
+    )
+    .unwrap();
+    let (ok3, v3, log3) = run_build();
+    assert!(ok3, "inline-edit rebuild failed:\n{log3}");
+    assert_eq!(v3, "51", "wrong output on inline edit:\n{log3}");
+    assert!(log3.contains("MISS lib_b"), "expected MISS lib_b:\n{log3}");
+
+    // 4. Breaking pub signature edit -> MUST fail closed (exit != 0).
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(
+        ws.join("lib_a").join("src").join("lib.rs"),
+        "pub fn compute(x: i32, y: i32) -> i32 { x + y }\n\n\
+         #[inline]\n\
+         pub fn inl(x: i32) -> i32 { x * 3 }\n",
+    )
+    .unwrap();
+    let (ok4, _, log4) = run_build();
+    assert!(!ok4, "breaking signature edit must fail closed:\n{log4}");
+    assert!(
+        !log4.contains("HIT  lib_b"),
+        "lib_b must NOT hit CAS on breaking signature edit:\n{log4}"
+    );
+    assert!(
+        log4.contains("E0061"),
+        "expected exact rustc E0061 signature error in lib_b:\n{log4}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn e2e_stub_check_catches_edited_file_error_and_stubs_siblings() {
+    let driver_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("driver")
+        .join("target")
+        .join("release")
+        .join(if cfg!(windows) {
+            "ferrojet-driver.exe"
+        } else {
+            "ferrojet-driver"
+        });
+    if !driver_path.is_file() {
+        eprintln!(
+            "skipping stub-check e2e: driver not built at {}",
+            driver_path.display()
+        );
+        return;
+    }
+
+    let root = temp_dir("stub-check");
+    let cas_dir = root.join("cas");
+    let tdir = root.join("target");
+    let proj = root.join("proj");
+    fs::create_dir_all(proj.join("src")).unwrap();
+
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"stubdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("src").join("sibling.rs"),
+        "pub fn helper(x: i32) -> i32 {\n    let y = x + 1;\n    y * 2\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("src").join("lib.rs"),
+        "mod sibling;\npub fn entry(x: i32) -> i32 { sibling::helper(x) }\n",
+    )
+    .unwrap();
+
+    let wrapper = bin_path();
+    let run_check = || {
+        std::process::Command::new(&wrapper)
+            .current_dir(&proj)
+            .args([
+                "check",
+                "--fast-cold",
+                "--driver",
+                &driver_path.to_string_lossy(),
+            ])
+            .env("CARGO_TARGET_DIR", &tdir)
+            .env("FERROJET_CAS_DIR", &cas_dir)
+            .env("FERROJET_LOG", "1")
+            .output()
+            .unwrap()
+    };
+
+    // 1. First check succeeds and writes `.ferrojet-last-check`.
+    let out1 = run_check();
+    assert!(
+        out1.status.success(),
+        "initial check failed:\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(tdir.join(".ferrojet-last-check").is_file());
+
+    // Sleep slightly so edited file mtime is strictly >= last check marker.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // 2. Introduce a type error in lib.rs while leaving sibling.rs untouched.
+    fs::write(
+        proj.join("src").join("lib.rs"),
+        "mod sibling;\npub fn entry(x: i32) -> i32 { let _s: &str = sibling::helper(x); 0 }\n",
+    )
+    .unwrap();
+    let out2 = run_check();
+    let log2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(!out2.status.success(), "type error must be caught:\n{log2}");
+    assert!(
+        log2.contains("stubbed_files=1"),
+        "expected sibling.rs to be stubbed:\n{log2}"
+    );
+
+    // 3. Fix lib.rs -> must pass cleanly with sibling still stubbed.
+    fs::write(
+        proj.join("src").join("lib.rs"),
+        "mod sibling;\npub fn entry(x: i32) -> i32 { sibling::helper(x) + 1 }\n",
+    )
+    .unwrap();
+    let out3 = run_check();
+    let log3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(out3.status.success(), "fixed check failed:\n{log3}");
+    assert!(
+        log3.contains("stubbed_files=1"),
+        "expected sibling.rs to be stubbed:\n{log3}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

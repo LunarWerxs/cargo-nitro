@@ -858,3 +858,175 @@ fn cas_strict_verify_handles_size_match_and_corruption() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fast_release_tiering_separates_cold_deps_and_hot_crates() {
+    let base_dep = vec![
+        "--crate-name".to_string(),
+        "serde".to_string(),
+        "--crate-type".to_string(),
+        "rlib".to_string(),
+        "--cap-lints".to_string(),
+        "allow".to_string(),
+        "-C".to_string(),
+        "opt-level=3".to_string(),
+        "-C".to_string(),
+        "codegen-units=1".to_string(),
+        "-C".to_string(),
+        "lto=thin".to_string(),
+    ];
+    let mut final_dep = base_dep.clone();
+    let mut key_dep = base_dep.clone();
+    crate::wrapper::apply_fast_release_tiering(
+        &mut final_dep,
+        &mut key_dep,
+        &base_dep,
+        Some("/tmp/lto"),
+        "",
+        "s",
+        false,
+    );
+    assert!(final_dep.contains(&"opt-level=s".to_string()));
+    assert!(final_dep.contains(&"codegen-units=16".to_string()));
+    assert!(final_dep.contains(&"embed-bitcode=no".to_string()));
+    assert!(!final_dep.iter().any(|a| a.starts_with("lto=")));
+    assert_eq!(final_dep, key_dep);
+
+    // Hot override promotes dep crate back to ThinLTO.
+    let mut final_hot_dep = base_dep.clone();
+    let mut key_hot_dep = base_dep.clone();
+    crate::wrapper::apply_fast_release_tiering(
+        &mut final_hot_dep,
+        &mut key_hot_dep,
+        &base_dep,
+        Some("/tmp/lto"),
+        "serde",
+        "s",
+        false,
+    );
+    assert!(final_hot_dep.contains(&"opt-level=3".to_string()));
+    assert!(final_hot_dep.contains(&"linker-plugin-lto".to_string()));
+    assert!(final_hot_dep.contains(&"embed-bitcode=yes".to_string()));
+    assert!(!final_hot_dep.iter().any(|a| a.starts_with("lto=")));
+
+    // Workspace linking bin gets lld ThinLTO cache args in final_args, NOT in key_args.
+    let base_bin = vec![
+        "--crate-name".to_string(),
+        "my_app".to_string(),
+        "--crate-type".to_string(),
+        "bin".to_string(),
+        "--emit=dep-info,link".to_string(),
+        "-C".to_string(),
+        "opt-level=3".to_string(),
+        "-C".to_string(),
+        "lto=thin".to_string(),
+    ];
+    let mut final_bin = base_bin.clone();
+    let mut key_bin = base_bin.clone();
+    crate::wrapper::apply_fast_release_tiering(
+        &mut final_bin,
+        &mut key_bin,
+        &base_bin,
+        Some("/tmp/lto"),
+        "",
+        "s",
+        true,
+    );
+    assert!(final_bin.contains(&"linker-plugin-lto".to_string()));
+    assert!(!final_bin.iter().any(|a| a.starts_with("lto=")));
+    assert!(
+        final_bin
+            .iter()
+            .any(|a| a.contains("lldltocache:/tmp/lto") || a.contains("thinlto-cache-dir=/tmp/lto"))
+    );
+    assert!(
+        !key_bin
+            .iter()
+            .any(|a| a.contains("lldltocache:") || a.contains("thinlto-cache-dir="))
+    );
+    assert!(
+        key_bin
+            .iter()
+            .any(|a| a.contains("opt:lldlto=0") || a.contains("--lto-O0"))
+    );
+}
+
+#[test]
+fn cc_wrapper_recognizes_compilers_and_filters_flags() {
+    assert!(crate::cc_wrapper::is_cc_compiler("cl.exe"));
+    assert!(crate::cc_wrapper::is_cc_compiler(r"C:\MSVC\cl.exe"));
+    assert!(crate::cc_wrapper::is_cc_compiler("gcc"));
+    assert!(crate::cc_wrapper::is_cc_compiler("clang++"));
+    assert!(crate::cc_wrapper::is_cc_compiler("x86_64-linux-gnu-gcc"));
+    assert!(!crate::cc_wrapper::is_cc_compiler("rustc.exe"));
+    assert!(!crate::cc_wrapper::is_cc_compiler("link.exe"));
+
+    let root = temp_dir("cc-parse");
+    let src = root.join("foo.c");
+    fs::write(&src, "int foo(void) { return 42; }\n").unwrap();
+    let s = src.to_string_lossy().to_string();
+
+    // Valid MSVC /MD + /Z7 + /Fo: compile must cache cleanly (never confused with GNU -MD depfile flag).
+    let ok_msvc = vec![
+        "/nologo".to_string(),
+        "/MD".to_string(),
+        "/O2".to_string(),
+        "/Z7".to_string(),
+        "/c".to_string(),
+        "/Fo:out.obj".to_string(),
+        s.clone(),
+    ];
+    let parsed = crate::cc_wrapper::parse_cc_invocation("cl.exe", &ok_msvc).unwrap();
+    assert_eq!(parsed.output, PathBuf::from("out.obj"));
+
+    let ok_msvc_dash = vec![
+        "-nologo".to_string(),
+        "-MD".to_string(),
+        "-O2".to_string(),
+        "-Z7".to_string(),
+        "-c".to_string(),
+        "-Foout2.obj".to_string(),
+        s.clone(),
+    ];
+    let parsed_dash = crate::cc_wrapper::parse_cc_invocation("cl.exe", &ok_msvc_dash).unwrap();
+    assert_eq!(parsed_dash.output, PathBuf::from("out2.obj"));
+
+    // Shared PDB `/Zi` and PCH `/Yc` must fail closed.
+    let bad_zi = vec![
+        "/Zi".to_string(),
+        "/c".to_string(),
+        "/Foout.obj".to_string(),
+        s.clone(),
+    ];
+    assert!(crate::cc_wrapper::parse_cc_invocation("cl.exe", &bad_zi).is_none());
+    let bad_pch = vec![
+        "/Ycstdafx.h".to_string(),
+        "/c".to_string(),
+        "/Foout.obj".to_string(),
+        s.clone(),
+    ];
+    assert!(crate::cc_wrapper::parse_cc_invocation("cl.exe", &bad_pch).is_none());
+
+    // Valid GNU `-c -o` compile caches cleanly; `-MF` fails closed.
+    let ok_gnu = vec![
+        "-O2".to_string(),
+        "-c".to_string(),
+        "-o".to_string(),
+        "foo.o".to_string(),
+        s.clone(),
+    ];
+    let parsed_gnu = crate::cc_wrapper::parse_cc_invocation("gcc", &ok_gnu).unwrap();
+    assert_eq!(parsed_gnu.output, PathBuf::from("foo.o"));
+    let bad_mf = vec![
+        "-MD".to_string(),
+        "-MF".to_string(),
+        "foo.d".to_string(),
+        "-c".to_string(),
+        "-o".to_string(),
+        "foo.o".to_string(),
+        s,
+    ];
+    assert!(crate::cc_wrapper::parse_cc_invocation("gcc", &bad_mf).is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}

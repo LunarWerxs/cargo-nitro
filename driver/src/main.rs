@@ -17,8 +17,15 @@
 //!   * Enables parallel rustc frontend (`-Zthreads=N`).
 //! - `FERROJET_ITEMS_ONLY=1`:
 //!   * Stops right after item/type analysis for ultra-fast signature/type checking.
+//! - `FERROJET_EARLY_CUTOFF=1`:
+//!   * Computes an interface-only SVH for eligible debug non-proc-macro `rlib`/`lib` crates,
+//!     disables `metadata_crate_hash` and `inline_mir`, overrides `crate_hash`, and writes
+//!     `lib<crate><extra>.fj-svh` so downstream crates skip recompilation on body-only edits.
+//! - `FERROJET_STUB_CHECK=1`:
+//!   * During metadata-only `check` on workspace crates, installs `StubbingFileLoader` to
+//!     stub unchanged sibling `.rs` concrete function bodies to `{ loop {} }` in RAM.
 //! - `FERROJET_LOG=1` / `FERROJET_LOG_LLVM=1`:
-//!   * Logs per-crate timing, skipped dep borrowck count, and LLVM fallbacks to stderr.
+//!   * Logs per-crate timing, skipped dep borrowck count, stubbed file count, and LLVM fallbacks to stderr.
 
 #![feature(rustc_private)]
 
@@ -31,14 +38,23 @@ extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod early_cutoff;
+mod stub_loader;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::fx::FxIndexMap;
+use rustc_data_structures::svh::Svh;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_errors::ErrorGuaranteed;
 use rustc_interface::interface;
+use rustc_middle::query::LocalCrate;
 use rustc_middle::ty::{DefinitionSiteHiddenType, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_session::config::OptLevel;
@@ -52,6 +68,10 @@ static IS_DEP_CRATE: AtomicBool = AtomicBool::new(false);
 static SKIP_DEP_BORROWCK: AtomicBool = AtomicBool::new(false);
 static SKIPPED_BORROWCK: AtomicUsize = AtomicUsize::new(0);
 static ORIG_MIR_BORROWCK: OnceLock<usize> = OnceLock::new();
+static EARLY_CUTOFF_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OVERRIDE_SVH_LO: AtomicU64 = AtomicU64::new(0);
+static OVERRIDE_SVH_HI: AtomicU64 = AtomicU64::new(0);
+static LOGGED_SUMMARY: AtomicBool = AtomicBool::new(false);
 
 fn env_on(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
@@ -281,10 +301,83 @@ fn ferrojet_mir_borrowck<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Borrowc
     orig(tcx, def_id)
 }
 
+fn ferrojet_crate_hash(_tcx: TyCtxt<'_>, _cnum: LocalCrate) -> Svh {
+    let lo = OVERRIDE_SVH_LO.load(Ordering::Relaxed);
+    let hi = OVERRIDE_SVH_HI.load(Ordering::Relaxed);
+    Svh::new(Fingerprint::new(lo, hi))
+}
+
 fn override_queries(_session: &rustc_session::Session, providers: &mut Providers) {
-    let orig = providers.queries.mir_borrowck;
-    let _ = ORIG_MIR_BORROWCK.set(orig as usize);
-    providers.queries.mir_borrowck = ferrojet_mir_borrowck;
+    if SKIP_DEP_BORROWCK.load(Ordering::Relaxed) {
+        let orig = providers.queries.mir_borrowck;
+        let _ = ORIG_MIR_BORROWCK.set(orig as usize);
+        providers.queries.mir_borrowck = ferrojet_mir_borrowck;
+    }
+    if EARLY_CUTOFF_ACTIVE.load(Ordering::Relaxed) {
+        providers.queries.crate_hash = ferrojet_crate_hash;
+    }
+}
+
+fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).map(|s| s.as_str());
+        }
+        if let Some(rest) = args[i].strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            return Some(rest);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_rlib_only(args: &[String]) -> bool {
+    let mut types = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--crate-type"
+            && let Some(v) = args.get(i + 1)
+        {
+            types.extend(v.split(','));
+            i += 2;
+            continue;
+        }
+        if let Some(v) = args[i].strip_prefix("--crate-type=") {
+            types.extend(v.split(','));
+        }
+        i += 1;
+    }
+    !types.is_empty() && types.iter().all(|t| matches!(*t, "rlib" | "lib"))
+}
+
+fn is_metadata_only(args: &[String]) -> bool {
+    let mut saw_emit = false;
+    let mut has_metadata = false;
+    let mut has_codegen = false;
+    let mut i = 0;
+    while i < args.len() {
+        let val = if let Some(v) = args[i].strip_prefix("--emit=") {
+            Some(v)
+        } else if args[i] == "--emit" {
+            i += 1;
+            args.get(i).map(|s| s.as_str())
+        } else {
+            None
+        };
+        if let Some(v) = val {
+            saw_emit = true;
+            for part in v.split(',') {
+                match part {
+                    "metadata" => has_metadata = true,
+                    "link" | "obj" | "llvm-bc" | "llvm-ir" | "asm" | "mir" => has_codegen = true,
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    saw_emit && has_metadata && !has_codegen
 }
 
 struct FerroJetCallbacks {
@@ -292,6 +385,10 @@ struct FerroJetCallbacks {
     is_dep: bool,
     items_only: bool,
     log: bool,
+    stub_src_dir: Option<PathBuf>,
+    stub_since_nanos: Option<u128>,
+    stub_edited_files: HashSet<PathBuf>,
+    stubbed_count: Arc<AtomicUsize>,
 }
 
 impl Callbacks for FerroJetCallbacks {
@@ -299,18 +396,38 @@ impl Callbacks for FerroJetCallbacks {
         if config.opts.optimize == OptLevel::No && env_on("FERROJET_HINT_UNUSED") && self.is_dep {
             config.opts.unstable_opts.hint_mostly_unused = true;
         }
-        if SKIP_DEP_BORROWCK.load(Ordering::Relaxed) {
+        let early_cutoff = EARLY_CUTOFF_ACTIVE.load(Ordering::Relaxed);
+        if early_cutoff {
+            config.opts.unstable_opts.metadata_crate_hash = false;
+            config.opts.unstable_opts.inline_mir = Some(false);
+        }
+        if SKIP_DEP_BORROWCK.load(Ordering::Relaxed) || early_cutoff {
             config.override_queries = Some(override_queries);
+        }
+        if let Some(src_dir) = self.stub_src_dir.take() {
+            config.file_loader = Some(Box::new(stub_loader::StubbingFileLoader::new(
+                src_dir,
+                self.stub_since_nanos,
+                std::mem::take(&mut self.stub_edited_files),
+                Arc::clone(&self.stubbed_count),
+            )));
         }
     }
 
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
         if self.log {
+            LOGGED_SUMMARY.store(true, Ordering::Relaxed);
             let krate = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
             let skipped = SKIPPED_BORROWCK.load(Ordering::Relaxed);
+            let stubbed = self.stubbed_count.load(Ordering::Relaxed);
             let ms = self.start.elapsed().as_millis();
+            let cutoff_tag = if EARLY_CUTOFF_ACTIVE.load(Ordering::Relaxed) {
+                "1"
+            } else {
+                "0"
+            };
             eprintln!(
-                "[ferrojet-driver] crate={krate} dep={} skipped_borrowck={skipped} elapsed_ms={ms}",
+                "[ferrojet-driver] crate={krate} dep={} skipped_borrowck={skipped} stubbed_files={stubbed} early_cutoff={cutoff_tag} elapsed_ms={ms}",
                 self.is_dep
             );
         }
@@ -383,14 +500,104 @@ fn main() -> std::process::ExitCode {
         args.push(format!("-Zthreads={n}"));
     }
 
+    let stub_check_enabled =
+        !is_probe && env_on("FERROJET_STUB_CHECK") && !is_dep && is_metadata_only(&args);
+    let stub_src_dir = if stub_check_enabled {
+        args.iter()
+            .find(|a| a.ends_with(".rs") && std::path::Path::new(a.as_str()).is_file())
+            .and_then(|rs| {
+                std::path::Path::new(rs.as_str())
+                    .parent()
+                    .map(PathBuf::from)
+            })
+    } else {
+        None
+    };
+    let stub_since_nanos = std::env::var("FERROJET_CHECK_SINCE_NANOS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u128>().ok());
+    let stub_edited_files: HashSet<PathBuf> = std::env::var("FERROJET_EDITED_FILES")
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            p.canonicalize().unwrap_or(p)
+        })
+        .collect();
+
+    // Interface-only SVH early cutoff for debug workspace `rlib`/`lib` crates.
+    let mut svh_sidecar: Option<PathBuf> = None;
+    let try_early_cutoff = !is_probe
+        && env_on("FERROJET_EARLY_CUTOFF")
+        && !is_dep
+        && !has_lto(&args)
+        && is_debug_no_lto(&args)
+        && is_rlib_only(&args)
+        && !stub_check_enabled;
+    if try_early_cutoff
+        && let Some(out_dir) = find_flag_value(&args, "--out-dir")
+        && let Some(crate_name) = find_flag_value(&args, "--crate-name")
+        && let Some(svh) = early_cutoff::compute_interface_svh(&args)
+    {
+        OVERRIDE_SVH_LO.store(svh.0, Ordering::Relaxed);
+        OVERRIDE_SVH_HI.store(svh.1, Ordering::Relaxed);
+        EARLY_CUTOFF_ACTIVE.store(true, Ordering::Relaxed);
+        let extra = args
+            .iter()
+            .find_map(|a| {
+                a.strip_prefix("extra-filename=")
+                    .or_else(|| a.strip_prefix("-Cextra-filename="))
+            })
+            .unwrap_or("");
+        let sidecar_path = PathBuf::from(out_dir).join(format!("lib{crate_name}{extra}.fj-svh"));
+        // Write sidecar BEFORE running rustc so Cargo's pipelined downstream crates already see
+        // `.fj-svh` when they hash `--extern` inputs during a cold build. Remove it on failure.
+        let _ = std::fs::create_dir_all(out_dir);
+        let _ = std::fs::write(
+            &sidecar_path,
+            format!("{}\n", early_cutoff::format_svh_hex(svh)),
+        );
+        svh_sidecar = Some(sidecar_path);
+    } else {
+        EARLY_CUTOFF_ACTIVE.store(false, Ordering::Relaxed);
+    }
+
+    let stubbed_count = Arc::new(AtomicUsize::new(0));
+    let log_enabled = !is_probe && env_on("FERROJET_LOG");
     let mut callbacks = FerroJetCallbacks {
         start,
         is_dep,
         items_only: !is_probe && env_on("FERROJET_ITEMS_ONLY"),
-        log: !is_probe && env_on("FERROJET_LOG"),
+        log: log_enabled,
+        stub_src_dir,
+        stub_since_nanos,
+        stub_edited_files,
+        stubbed_count: Arc::clone(&stubbed_count),
     };
 
-    rustc_driver::catch_with_exit_code(|| {
+    let code = rustc_driver::catch_with_exit_code(|| {
         rustc_driver::compiler_entrypoint(&args, &mut callbacks);
-    })
+    });
+    if code != std::process::ExitCode::SUCCESS
+        && let Some(sidecar_path) = svh_sidecar
+    {
+        let _ = std::fs::remove_file(sidecar_path);
+    }
+    if log_enabled && !LOGGED_SUMMARY.load(Ordering::Relaxed) {
+        let krate = find_crate_name(&args);
+        let skipped = SKIPPED_BORROWCK.load(Ordering::Relaxed);
+        let stubbed = stubbed_count.load(Ordering::Relaxed);
+        let ms = start.elapsed().as_millis();
+        let cutoff_tag = if EARLY_CUTOFF_ACTIVE.load(Ordering::Relaxed) {
+            "1"
+        } else {
+            "0"
+        };
+        eprintln!(
+            "[ferrojet-driver] crate={krate} dep={is_dep} skipped_borrowck={skipped} stubbed_files={stubbed} early_cutoff={cutoff_tag} elapsed_ms={ms}"
+        );
+    }
+    code
 }

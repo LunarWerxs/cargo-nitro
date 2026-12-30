@@ -89,6 +89,25 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         key_args.push("link-arg=/Brepro".to_string());
     }
 
+    // Tiered --fast-release mode: hot crates get ThinLTO + lld cache; cold deps get native code (-Os, no LTO).
+    if std::env::var("FERROJET_FAST_RELEASE").as_deref() == Ok("1") {
+        let thinlto_dir = std::env::var("FERROJET_THINLTO_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let hot_list = std::env::var("FERROJET_HOT_CRATES").unwrap_or_default();
+        let cold_opt = std::env::var("FERROJET_COLD_OPT").unwrap_or_else(|_| "s".to_string());
+        let lto_o0 = std::env::var("FERROJET_LTO_O0").as_deref() == Ok("1");
+        apply_fast_release_tiering(
+            &mut final_args,
+            &mut key_args,
+            inspected_args,
+            thinlto_dir.as_deref(),
+            &hot_list,
+            &cold_opt,
+            lto_o0,
+        );
+    }
+
     let rustc_ver = match std::env::var("FERROJET_RUSTC_VER_HASH")
         .ok()
         .filter(|s| cas::is_sha256_hex(s))
@@ -108,15 +127,27 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     let norm_fn = |p: &str| cas::norm_path(p, &target_root, &out_dir);
     let rewrite_paths = |raw: &str| cas::rewrite_text_paths(raw, &target_root, &out_dir);
 
+    let is_stub_check_workspace = std::env::var("FERROJET_STUB_CHECK").as_deref() == Ok("1")
+        && is_metadata_only(&key_args)
+        && !is_dep_crate(&key_args);
+    // Under early cutoff, an intermediate `rlib` can be a CAS HIT even when a transitive
+    // dependency's `.rlib` body changed. Linking crates (`bin`, `test`, `cdylib`) only receive
+    // direct `--extern` args from Cargo, so always relink them under early cutoff to prevent
+    // shipping a stale transitive function body.
+    let skip_cas_lookup = is_stub_check_workspace
+        || (wants_link(&key_args) && std::env::var("FERROJET_EARLY_CUTOFF").as_deref() == Ok("1"));
+
     // Fast path: check CAS for an entry whose entire recorded `.d` input graph matches byte-for-byte.
-    if let Some((stdout, stderr)) = cas::find_and_restore(
-        &cas_dir,
-        &primary_key,
-        &target_root,
-        &out_dir,
-        norm_fn,
-        |raw| rewrite_paths(raw),
-    ) {
+    if !skip_cas_lookup
+        && let Some((stdout, stderr)) = cas::find_and_restore(
+            &cas_dir,
+            &primary_key,
+            &target_root,
+            &out_dir,
+            norm_fn,
+            |raw| rewrite_paths(raw),
+        )
+    {
         let _ = io::stdout().write_all(&stdout);
         let _ = io::stderr().write_all(&stderr);
         if std::env::var("FERROJET_LOG").as_deref() == Ok("1") {
@@ -203,6 +234,11 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         return code;
     }
     record_stat("MISS", &key_args);
+
+    // Never store stubbed `check` metadata in the shared CAS.
+    if is_stub_check_workspace {
+        return 0;
+    }
 
     if let Some(collected) = collect_outputs_and_deps(&key_args, &target_root, &out_dir)
         && let Some(dep_sig) = cas::hash_dep_list(&collected.deps, norm_fn)
@@ -463,10 +499,16 @@ pub(crate) fn compute_primary_key(
             if let Some((name, path_str)) = val.split_once('=') {
                 h.update_str(name);
                 let p = Path::new(path_str);
+                // When early cutoff is enabled and we are not linking, prefer the interface-only
+                // `.fj-svh` sidecar emitted by `ferrojet-driver` so body-only edits hit CAS downstream.
+                let use_early_cutoff =
+                    !is_linking && std::env::var("FERROJET_EARLY_CUTOFF").as_deref() == Ok("1");
                 // Cargo pipelining passes `.rmeta` during cold builds and `.rlib` during warm
                 // builds (once both are restored). Non-linking rlib/lib crates only read `.rmeta`,
                 // so normalize to the sibling `.rmeta` when available to avoid pipelining misses.
-                let hash_path = if !is_linking
+                let hash_path = if use_early_cutoff && p.with_extension("fj-svh").is_file() {
+                    p.with_extension("fj-svh")
+                } else if !is_linking
                     && p.extension().is_some_and(|e| e == "rlib")
                     && p.with_extension("rmeta").is_file()
                 {
@@ -508,6 +550,7 @@ pub(crate) fn compute_primary_key(
             || key == "PROFILE"
             || key == "TARGET"
             || key == "HOST"
+            || key == "FERROJET_EARLY_CUTOFF"
         {
             env_map.insert(key, cas::norm_path(&v, target_root, out_dir));
         }
@@ -660,6 +703,181 @@ fn collect_outputs_and_deps(
     })
 }
 
+fn is_dep_crate(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--cap-lints" && args.get(i + 1).is_some_and(|v| v == "allow") {
+            return true;
+        }
+        if args[i] == "--cap-lints=allow" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_proc_macro(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--crate-type" && args.get(i + 1).is_some_and(|v| v == "proc-macro") {
+            return true;
+        }
+        if let Some(v) = args[i].strip_prefix("--crate-type=")
+            && v.split(',').any(|t| t == "proc-macro")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_build_script(args: &[String]) -> bool {
+    matches!(
+        find_flag_value(args, "--crate-name"),
+        Some("build_script_build" | "build_script_main")
+    )
+}
+
+fn strip_c_flag(args: &mut Vec<String>, prefix: &str) {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-C" && args.get(i + 1).is_some_and(|v| v.starts_with(prefix)) {
+            args.remove(i);
+            args.remove(i);
+            continue;
+        }
+        if let Some(rest) = args[i].strip_prefix("-C")
+            && rest.starts_with(prefix)
+        {
+            args.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn rewrite_c_flag(args: &mut Vec<String>, prefix: &str, new_val: &str, append_if_missing: bool) {
+    let mut found = false;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-C" && args.get(i + 1).is_some_and(|v| v.starts_with(prefix)) {
+            args[i + 1] = new_val.to_string();
+            found = true;
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = args[i].strip_prefix("-C")
+            && rest.starts_with(prefix)
+        {
+            args[i] = format!("-C{new_val}");
+            found = true;
+        }
+        i += 1;
+    }
+    if !found && append_if_missing {
+        args.push("-C".to_string());
+        args.push(new_val.to_string());
+    }
+}
+
+fn is_valid_opt_level(v: &str) -> bool {
+    matches!(v, "0" | "1" | "2" | "3" | "s" | "z")
+}
+
+/// Apply Databend/Rattle-inspired tiered `--fast-release` optimization flags.
+/// - Cold third-party dependencies: `-C opt-level=<cold_opt>` (default `s`), `embed-bitcode=no`, no LTO.
+/// - Hot crates (workspace + `FERROJET_HOT_CRATES`): keep `opt-level=3`, use `linker-plugin-lto`
+///   with `lld`'s ThinLTO cache when `thinlto_dir` is provided (else `-C lto=thin`).
+/// - Cache dir paths are intentionally omitted from `key_args` so moving CAS doesn't cause misses.
+pub(crate) fn apply_fast_release_tiering(
+    final_args: &mut Vec<String>,
+    key_args: &mut Vec<String>,
+    inspected_args: &[String],
+    thinlto_dir: Option<&str>,
+    hot_crates_csv: &str,
+    cold_opt_raw: &str,
+    lto_o0: bool,
+) {
+    if is_metadata_only(inspected_args)
+        || is_proc_macro(inspected_args)
+        || is_build_script(inspected_args)
+    {
+        return;
+    }
+    let crate_name = find_flag_value(inspected_args, "--crate-name").unwrap_or("");
+    let in_hot_list = hot_crates_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|c| c == crate_name);
+    let is_hot = !is_dep_crate(inspected_args) || in_hot_list;
+
+    if !is_hot {
+        let cold_opt = if is_valid_opt_level(cold_opt_raw.trim()) {
+            cold_opt_raw.trim()
+        } else {
+            "s"
+        };
+        let opt_val = format!("opt-level={cold_opt}");
+        for target in [&mut *final_args, &mut *key_args] {
+            rewrite_c_flag(target, "opt-level=", &opt_val, true);
+            rewrite_c_flag(target, "codegen-units=", "codegen-units=16", false);
+            strip_c_flag(target, "lto=");
+            strip_c_flag(target, "lto");
+            strip_c_flag(target, "linker-plugin-lto");
+            rewrite_c_flag(target, "embed-bitcode=", "embed-bitcode=no", true);
+        }
+        return;
+    }
+
+    let linking = wants_link(inspected_args);
+    let msvc = is_msvc_target(inspected_args);
+    if let Some(cache_dir) = thinlto_dir {
+        for target in [&mut *final_args, &mut *key_args] {
+            strip_c_flag(target, "lto=");
+            strip_c_flag(target, "lto");
+            rewrite_c_flag(target, "linker-plugin-lto", "linker-plugin-lto", true);
+            if !linking {
+                rewrite_c_flag(target, "embed-bitcode=", "embed-bitcode=yes", true);
+            }
+        }
+        if linking {
+            if msvc {
+                final_args.push("-C".to_string());
+                final_args.push(format!("link-arg=/lldltocache:{cache_dir}"));
+                final_args.push("-C".to_string());
+                final_args
+                    .push("link-arg=/lldltocachepolicy:cache_size_bytes=2147483648".to_string());
+                if lto_o0 {
+                    final_args.push("-C".to_string());
+                    final_args.push("link-arg=/opt:lldlto=0".to_string());
+                    key_args.push("-C".to_string());
+                    key_args.push("link-arg=/opt:lldlto=0".to_string());
+                }
+            } else {
+                final_args.push("-C".to_string());
+                final_args.push(format!("link-arg=-Wl,--thinlto-cache-dir={cache_dir}"));
+                final_args.push("-C".to_string());
+                final_args.push(
+                    "link-arg=-Wl,--thinlto-cache-policy=cache_size_bytes=2147483648".to_string(),
+                );
+                if lto_o0 {
+                    final_args.push("-C".to_string());
+                    final_args.push("link-arg=-Wl,--lto-O0".to_string());
+                    key_args.push("-C".to_string());
+                    key_args.push("link-arg=-Wl,--lto-O0".to_string());
+                }
+            }
+        }
+    } else if linking {
+        for target in [&mut *final_args, &mut *key_args] {
+            rewrite_c_flag(target, "lto=", "lto=thin", true);
+        }
+    }
+}
+
 fn is_msvc_target(args: &[String]) -> bool {
     if let Some(target) = find_flag_value(args, "--target") {
         target.ends_with("-windows-msvc")
@@ -680,7 +898,10 @@ mod tests {
     fn brepro_only_targets_windows_msvc() {
         assert!(!is_msvc_target(&s(&["--target", "wasm32-unknown-unknown"])));
         assert!(!is_msvc_target(&s(&["--target=wasm32-unknown-unknown"])));
-        assert!(!is_msvc_target(&s(&["--target", "x86_64-unknown-linux-gnu"])));
+        assert!(!is_msvc_target(&s(&[
+            "--target",
+            "x86_64-unknown-linux-gnu"
+        ])));
         assert!(is_msvc_target(&s(&["--target", "x86_64-pc-windows-msvc"])));
         assert!(is_msvc_target(&s(&["--target", "aarch64-pc-windows-msvc"])));
         assert_eq!(is_msvc_target(&[]), cfg!(all(windows, target_env = "msvc")));
