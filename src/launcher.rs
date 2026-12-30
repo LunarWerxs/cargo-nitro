@@ -288,15 +288,18 @@ fn parse_cargo_jobs(cargo_args: &[String], cpus: usize) -> usize {
 }
 
 fn has_user_linker_override(cargo_args: &[String]) -> bool {
-    if cargo_args
-        .iter()
-        .any(|a| a.contains("linker=") || a.contains("linker =") || a.contains("-fuse-ld="))
-    {
+    let matches_override = |s: &str| {
+        s.contains("linker=")
+            || s.contains("linker =")
+            || s.contains("-fuse-ld=")
+            || s.contains("--ld-path=")
+    };
+    if cargo_args.iter().any(|a| matches_override(a)) {
         return true;
     }
     for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
         if let Ok(val) = std::env::var(var)
-            && (val.contains("linker=") || val.contains("-fuse-ld="))
+            && matches_override(&val)
         {
             return true;
         }
@@ -378,8 +381,10 @@ fn maybe_inject_fast_linker(
         return;
     }
     if cfg!(all(windows, target_env = "msvc")) && std::env::consts::ARCH == "x86_64" {
-        if let Some(lld) = detect_windows_lld_link(toolchain) {
-            let escaped = lld.to_string_lossy().replace('\\', "/");
+        if let Some(linker) =
+            detect_windows_lld_link(toolchain).or_else(|| find_on_path("wild.exe"))
+        {
+            let escaped = linker.to_string_lossy().replace('\\', "/");
             cmd.arg("--config").arg(format!(
                 "target.x86_64-pc-windows-msvc.linker=\"{escaped}\""
             ));
@@ -390,6 +395,9 @@ fn maybe_inject_fast_linker(
             if jobs > 1 && std::env::var("MOLD_JOBS").is_err() {
                 cmd.env("MOLD_JOBS", "1");
             }
+        } else if let Some(wild) = find_on_path("wild") {
+            let escaped = wild.to_string_lossy();
+            append_rustflag(cmd, &format!("-Clink-arg=--ld-path={escaped}"));
         } else if find_on_path("ld.lld").is_some() {
             append_rustflag(cmd, "-Clink-arg=-fuse-ld=lld");
         }
