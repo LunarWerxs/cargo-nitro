@@ -28,6 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::cas::{self, ArtifactSpec};
 use crate::depfile;
 use crate::hash::{self, Hasher};
+use crate::inputs::InputGuard;
 use crate::wrapper;
 
 const LAST_USED_TOUCH_INTERVAL_SECS: u64 = 300;
@@ -208,9 +209,10 @@ pub(crate) fn compute_compile_key(
     args: &[String],
     target_root: &Path,
     out_dir: &Path,
+    guard: &mut InputGuard,
 ) -> io::Result<String> {
     let mut h = Hasher::new();
-    h.update_str("cargo-nitro-rlink-v1");
+    h.update_str("cargo-nitro-rlink-v2");
     h.update_str(rustc_ver);
 
     let expanded = wrapper::expand_response_files(args);
@@ -250,12 +252,12 @@ pub(crate) fn compute_compile_key(
         if a == "--extern"
             && let Some(val) = args.get(i + 1)
         {
-            hash_extern_arg(&mut h, val, target_root, out_dir)?;
+            hash_extern_arg(&mut h, val, target_root, out_dir, guard)?;
             i += 2;
             continue;
         }
         if let Some(val) = a.strip_prefix("--extern=") {
-            hash_extern_arg(&mut h, val, target_root, out_dir)?;
+            hash_extern_arg(&mut h, val, target_root, out_dir, guard)?;
             i += 1;
             continue;
         }
@@ -297,7 +299,7 @@ pub(crate) fn compute_compile_key(
         let p = Path::new(&cargo_out);
         if p.is_dir() {
             h.update_str("<ENV_OUT_DIR>");
-            hash_dir_recursive(p, p, &mut h)?;
+            wrapper::hash_dir_recursive(p, p, &mut h, guard)?;
         }
     }
 
@@ -309,6 +311,7 @@ fn hash_extern_arg(
     val: &str,
     target_root: &Path,
     out_dir: &Path,
+    guard: &mut InputGuard,
 ) -> io::Result<()> {
     h.update_str("--extern");
     if let Some((name, path_str)) = val.split_once('=') {
@@ -325,8 +328,7 @@ fn hash_extern_arg(
             p.to_path_buf()
         };
         if hash_path.is_file() {
-            let len = h.update_file(&hash_path)?;
-            h.update(&len.to_le_bytes());
+            guard.hash_known(h, &hash_path)?;
         } else {
             h.update_str(&cas::norm_path(path_str, target_root, out_dir));
         }
@@ -354,27 +356,6 @@ fn norm_arg(a: &str, target_root: &Path, out_dir: &Path) -> String {
     } else {
         cas::norm_path(a, target_root, out_dir)
     }
-}
-
-fn hash_dir_recursive(root: &Path, dir: &Path, h: &mut Hasher) -> io::Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for ent in entries {
-        let p = ent.path();
-        let rel = p
-            .strip_prefix(root)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if p.is_dir() {
-            hash_dir_recursive(root, &p, h)?;
-        } else if p.is_file() {
-            h.update_str(&rel);
-            let len = h.update_file(&p)?;
-            h.update(&len.to_le_bytes());
-        }
-    }
-    Ok(())
 }
 
 /// Build clean arguments for the `-Z link-only <rlink_path>` invocation.
@@ -494,8 +475,15 @@ pub(crate) fn try_link_only_build(req: &LinkOnlyRequest<'_>) -> Option<i32> {
 
     let crate_name = find_flag_value(req.key_args, "--crate-name")?;
     let stem = compute_crate_stem(req.key_args, crate_name);
-    let compile_key =
-        compute_compile_key(req.rustc_ver, req.key_args, req.target_root, req.out_dir).ok()?;
+    let mut guard = InputGuard::new();
+    let compile_key = compute_compile_key(
+        req.rustc_ver,
+        req.key_args,
+        req.target_root,
+        req.out_dir,
+        &mut guard,
+    )
+    .ok()?;
     let norm_fn = |p: &str| cas::norm_path(p, req.target_root, req.out_dir);
 
     // 1. HIT path: restore `.rlink`, `*.rcgu.o`, and `.d`, then run `-Z link-only`.
@@ -554,7 +542,7 @@ pub(crate) fn try_link_only_build(req: &LinkOnlyRequest<'_>) -> Option<i32> {
     rcgu_files.sort();
 
     let depfile_path = req.out_dir.join(format!("{stem}.d"));
-    let mut deps = Vec::new();
+    let mut deps = Some(Vec::new());
     let mut env_deps = Vec::new();
     if depfile_path.is_file()
         && let Ok(content) = fs::read_to_string(&depfile_path)
@@ -568,6 +556,7 @@ pub(crate) fn try_link_only_build(req: &LinkOnlyRequest<'_>) -> Option<i32> {
         .key_args
         .iter()
         .find(|a| !a.starts_with('-') && a.ends_with(".rs") && Path::new(a.as_str()).is_file())
+        && let Some(deps) = deps.as_mut()
     {
         let src_path = Path::new(src.as_str());
         let resolved = if src_path.is_absolute() {
@@ -609,8 +598,13 @@ pub(crate) fn try_link_only_build(req: &LinkOnlyRequest<'_>) -> Option<i32> {
         });
     }
 
+    let deps = deps.unwrap_or_default();
     if !deps.is_empty()
         && let Some(dep_sig) = cas::hash_dep_list(&deps, norm_fn)
+        && guard
+            .verify(&deps)
+            .inspect_err(|why| wrapper::report_not_stored(Some(crate_name), why))
+            .is_ok()
     {
         let norm_deps: Vec<String> = deps.iter().map(|p| norm_fn(p)).collect();
         let rlink_name = format!("{stem}.rlink");

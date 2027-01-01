@@ -2,8 +2,10 @@ mod cas;
 mod cc_wrapper;
 mod depfile;
 mod hash;
+mod inputs;
 mod launcher;
 mod link_only;
+mod update;
 mod wrapper;
 
 #[cfg(test)]
@@ -34,6 +36,8 @@ fn print_usage() {
            cargo nitro status\n\
            cargo nitro cache-prune [--dry-run]\n\
            cargo nitro cache-clear\n\
+           cargo nitro update [--check]\n\
+           cargo nitro auto-update [on|off|status]\n\
          As RUSTC_WRAPPER: cargo-nitro <rustc> <args...>\n\
          As CC wrapper:    cargo-nitro --cc-wrapper <compiler> <args...>"
     );
@@ -58,6 +62,15 @@ fn main() {
         }
         "--wrapper" => {
             std::process::exit(wrapper::run_wrapper(&args[1..]));
+        }
+        "update" => {
+            std::process::exit(update::run_update(&args[1..]));
+        }
+        "auto-update" => {
+            std::process::exit(update::run_auto_update(&args[1..]));
+        }
+        "--apply-update" => {
+            std::process::exit(update::run_apply(&args[1..]));
         }
         "--cc-wrapper" => {
             std::process::exit(cc_wrapper::run_cc_wrapper(&args[1..]));

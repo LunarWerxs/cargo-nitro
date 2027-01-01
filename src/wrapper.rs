@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use crate::cas::{self, ArtifactSpec};
 use crate::depfile;
 use crate::hash::Hasher;
+use crate::inputs::InputGuard;
 use crate::link_only;
 
 const MAX_RESPONSE_FILE_DEPTH: usize = 8;
@@ -58,6 +59,7 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     }
     let rustc = &args[0];
     let rustc_args = &args[1..];
+    let mut guard = InputGuard::new();
     let expanded_args = expand_response_files(rustc_args);
     let inspected_args: &[String] = &expanded_args;
 
@@ -121,7 +123,13 @@ pub fn run_wrapper(args: &[String]) -> i32 {
         },
     };
 
-    let primary_key = match compute_primary_key(&rustc_ver, &key_args, &target_root, &out_dir) {
+    let primary_key = match compute_primary_key_guarded(
+        &rustc_ver,
+        &key_args,
+        &target_root,
+        &out_dir,
+        &mut guard,
+    ) {
         Ok(k) => k,
         Err(_) => return exec_passthrough(&effective_rustc, &final_args),
     };
@@ -265,19 +273,29 @@ pub fn run_wrapper(args: &[String]) -> i32 {
     if let Some(collected) = collect_outputs_and_deps(&key_args, &target_root, &out_dir)
         && let Some(dep_sig) = cas::hash_dep_list(&collected.deps, norm_fn)
     {
-        let norm_deps: Vec<String> = collected.deps.iter().map(|p| norm_fn(p)).collect();
-        let _ = cas::store_entry(&cas::StoreRequest {
-            cas_dir: &cas_dir,
-            primary_key: &primary_key,
-            dep_sig: &dep_sig,
-            norm_deps: &norm_deps,
-            env_deps: &collected.env_deps,
-            artifacts: &collected.artifacts,
-            stdout: &captured_stdout,
-            stderr: &captured_stderr,
-            target_root: &target_root,
-            out_dir: &out_dir,
-        });
+        // `@response` files belong to Cargo; rustc read them on its own after we did.
+        let proof = if expand_response_files(rustc_args) == expanded_args {
+            guard.verify(&collected.deps)
+        } else {
+            Err("a response file changed".to_string())
+        };
+        if let Err(why) = proof {
+            report_not_stored(find_flag_value(&key_args, "--crate-name"), &why);
+        } else {
+            let norm_deps: Vec<String> = collected.deps.iter().map(|p| norm_fn(p)).collect();
+            let _ = cas::store_entry(&cas::StoreRequest {
+                cas_dir: &cas_dir,
+                primary_key: &primary_key,
+                dep_sig: &dep_sig,
+                norm_deps: &norm_deps,
+                env_deps: &collected.env_deps,
+                artifacts: &collected.artifacts,
+                stdout: &captured_stdout,
+                stderr: &captured_stderr,
+                target_root: &target_root,
+                out_dir: &out_dir,
+            });
+        }
         if std::env::var("CARGO_NITRO_LOG").as_deref() == Ok("1") {
             let krate = find_flag_value(&key_args, "--crate-name").unwrap_or("?");
             eprintln!(
@@ -483,14 +501,39 @@ fn norm_arg(a: &str, target_root: &Path, out_dir: &Path) -> String {
     }
 }
 
+/// Say why a finished compile was not cached (only with `CARGO_NITRO_LOG=1`).
+pub(crate) fn report_not_stored(what: Option<&str>, why: &str) {
+    if std::env::var("CARGO_NITRO_LOG").as_deref() == Ok("1") {
+        let what = what.unwrap_or("?");
+        eprintln!("[cargo-nitro] NOT STORED {what}: {why} during the compile");
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn compute_primary_key(
     rustc_ver: &str,
     args: &[String],
     target_root: &Path,
     out_dir: &Path,
 ) -> io::Result<String> {
+    compute_primary_key_guarded(
+        rustc_ver,
+        args,
+        target_root,
+        out_dir,
+        &mut InputGuard::new(),
+    )
+}
+
+fn compute_primary_key_guarded(
+    rustc_ver: &str,
+    args: &[String],
+    target_root: &Path,
+    out_dir: &Path,
+    guard: &mut InputGuard,
+) -> io::Result<String> {
     let mut h = Hasher::new();
-    h.update_str("cargo-nitro-v2");
+    h.update_str("cargo-nitro-v3");
     h.update_str(rustc_ver);
 
     let expanded = expand_response_files(args);
@@ -539,8 +582,7 @@ pub(crate) fn compute_primary_key(
                     p.to_path_buf()
                 };
                 if hash_path.is_file() {
-                    let len = h.update_file(&hash_path)?;
-                    h.update(&len.to_le_bytes());
+                    guard.hash_known(&mut h, &hash_path)?;
                 } else {
                     h.update_str(&cas::norm_path(path_str, target_root, out_dir));
                 }
@@ -587,14 +629,19 @@ pub(crate) fn compute_primary_key(
         let p = Path::new(&cargo_out);
         if p.is_dir() {
             h.update_str("<ENV_OUT_DIR>");
-            hash_dir_recursive(p, p, &mut h)?;
+            hash_dir_recursive(p, p, &mut h, guard)?;
         }
     }
 
     Ok(h.finalize_hex())
 }
 
-fn hash_dir_recursive(root: &Path, dir: &Path, h: &mut Hasher) -> io::Result<()> {
+pub(crate) fn hash_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    h: &mut Hasher,
+    guard: &mut InputGuard,
+) -> io::Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for ent in entries {
@@ -605,11 +652,10 @@ fn hash_dir_recursive(root: &Path, dir: &Path, h: &mut Hasher) -> io::Result<()>
             .to_string_lossy()
             .replace('\\', "/");
         if p.is_dir() {
-            hash_dir_recursive(root, &p, h)?;
+            hash_dir_recursive(root, &p, h, guard)?;
         } else if p.is_file() {
             h.update_str(&rel);
-            let len = h.update_file(&p)?;
-            h.update(&len.to_le_bytes());
+            guard.hash_known(h, &p)?;
         }
     }
     Ok(())
@@ -687,7 +733,7 @@ fn collect_outputs_and_deps(
     if let Some(dp) = depfile_path
         && let Ok(content) = fs::read_to_string(&dp)
     {
-        deps = depfile::existing_dep_files(&dp, &content);
+        deps = depfile::existing_dep_files(&dp, &content)?;
         env_deps = depfile::parse_env_deps(&content);
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "cargo-nitro"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Drop-in Rust build accelerator: zero-dependency SHA-256 build cache + Cranelift dev mode with automatic LLVM fallback"

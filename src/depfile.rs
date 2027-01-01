@@ -86,7 +86,9 @@ fn tokenize_deps(rhs: &str) -> Vec<String> {
 
 /// Filter out non-existent virtual entries and resolve relative paths against cwd (Cargo's rustc working dir)
 /// before checking existence, falling back to depfile.parent().
-pub fn existing_dep_files(depfile: &Path, content: &str) -> Vec<String> {
+/// Returns `None` when a listed file is gone: an entry stored without it would never notice
+/// its next version.
+pub fn existing_dep_files(depfile: &Path, content: &str) -> Option<Vec<String>> {
     let cwd = std::env::current_dir().ok();
     let base = depfile.parent();
     let mut out = BTreeSet::new();
@@ -105,16 +107,12 @@ pub fn existing_dep_files(depfile: &Path, content: &str) -> Vec<String> {
         } else {
             None
         };
-        if let Some(abs) = resolved
-            && abs.is_file()
-        {
-            // Store the lexically normalized absolute path without filesystem canonicalize syscalls
-            // so CAS lookups stay valid across different target dirs/cwds and `./` / `../` spellings.
-            let norm = crate::cas::normalize_lexical(&abs.to_string_lossy());
-            out.insert(norm);
-        }
+        let abs = resolved.filter(|p| p.is_file())?;
+        // Store the lexically normalized absolute path without filesystem canonicalize syscalls
+        // so CAS lookups stay valid across different target dirs/cwds and `./` / `../` spellings.
+        out.insert(crate::cas::normalize_lexical(&abs.to_string_lossy()));
     }
-    out.into_iter().collect()
+    Some(out.into_iter().collect())
 }
 
 /// Unescape a rustc `# env-dep:` value (handles `\n`, `\r`, `\t`, `\0`, `\\`).

@@ -2,6 +2,18 @@
 
 All notable changes to Cargo Nitro are documented in this file.
 
+## [0.3.0] - 2026-12-31
+
+FerroJet is now **Cargo Nitro**: `cargo-nitro`, `nitro-driver`, and `CARGO_NITRO_*` instead of `FERROJET_*`.
+
+### Fixed
+- **Old code served for new sources**: a source edited while the compiler was running had the old output stored under its new content, and every later build got that old output. An entry is now stored only when the file change times prove that no input changed during the compile. This covers the Rust, link-only and C/C++ caches, edits that restore the modification time, renamed folders and deleted files.
+- Entries written by earlier versions are never used again.
+
+### Added
+- **`cargo nitro update`** and **`cargo nitro auto-update on`**: install the latest release, verified by checksum, without ever getting in the way of a running build.
+- **`--fast-release`**, a C/C++ compile cache, early cutoff for body-only edits, and a link-only path for binaries.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

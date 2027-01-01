@@ -57,9 +57,18 @@ Includes both `cargo-nitro` and the optional `nitro-driver`. Drop both files any
 
 | Platform | Archive |
 | --- | --- |
-| **Windows (x64)** | **[`cargo-nitro-v0.1.0-x86_64-pc-windows-msvc.zip`](https://github.com/LunarWerxs/cargo-nitro/releases/download/v0.1.0/cargo-nitro-v0.1.0-x86_64-pc-windows-msvc.zip)** |
-| **Linux (x64)** | **[`cargo-nitro-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/LunarWerxs/cargo-nitro/releases/download/v0.1.0/cargo-nitro-v0.1.0-x86_64-unknown-linux-gnu.tar.gz)** |
-| **Checksums** | [`SHA256SUMS.txt`](https://github.com/LunarWerxs/cargo-nitro/releases/download/v0.1.0/SHA256SUMS.txt) |
+| **Windows (x64)** | **[`cargo-nitro-v0.3.0-x86_64-pc-windows-msvc.zip`](https://github.com/LunarWerxs/cargo-nitro/releases/download/v0.3.0/cargo-nitro-v0.3.0-x86_64-pc-windows-msvc.zip)** |
+| **Linux (x64)** | **[`cargo-nitro-v0.3.0-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/LunarWerxs/cargo-nitro/releases/download/v0.3.0/cargo-nitro-v0.3.0-x86_64-unknown-linux-gnu.tar.gz)** |
+| **Checksums** | [`SHA256SUMS.txt`](https://github.com/LunarWerxs/cargo-nitro/releases/download/v0.3.0/SHA256SUMS.txt) |
+
+### Updates
+
+```bash
+cargo nitro update           # install the latest release now
+cargo nitro auto-update on   # Windows: look once a day from now on
+```
+
+The new version takes over in a single step while no build is running, so a build never finds the program missing. The one before stays beside it as `cargo-nitro.previous`.
 
 ### Build from source
 
@@ -116,6 +125,8 @@ Pass `--stable` or `--release` (or set `CARGO_NITRO_DEFAULT_STABLE=1`) to run st
 | `cargo nitro status` | Show Rust CAS, C/C++ CAS, ThinLTO cache size, cap, driver, and detected nightly toolchain |
 | `cargo nitro cache-prune` | Enforce the configured disk cap immediately (across Rust and C/C++ CAS) |
 | `cargo nitro cache-clear` | Delete all cached entries (Rust CAS, C/C++ CAS, and ThinLTO cache) |
+| `cargo nitro update [--check]` | Install the latest release (checksum-verified; waits until no build is using the old one) |
+| `cargo nitro auto-update on\|off\|status` | Look for a new release once a day (Windows) |
 
 Flags: `--stable`, `--fast-cold`, `--fast-release`, `--lazy`, `--cranelift`, `--no-cc-cache`, `--driver <PATH>`, `--windows-trimmed <PATH>`.
 

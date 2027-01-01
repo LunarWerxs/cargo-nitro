@@ -2,6 +2,7 @@
 //! Zero external dependencies. Fails closed to direct compiler execution on any
 //! unsupported flag, PCH, shared PDB (`/Zi`), depfile emission, or preprocessor error.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cas;
 use crate::hash::Hasher;
-use crate::wrapper::expand_response_files;
+use crate::inputs::InputGuard;
+use crate::wrapper::{expand_response_files, report_not_stored};
 
 static CC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -32,13 +34,15 @@ pub(crate) struct ParsedCcInvocation {
     pub key_args: Vec<String>,
 }
 
+/// Lowercase file name; accepts Windows separators on every platform.
+fn file_name_lower(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.to_ascii_lowercase()
+}
+
 /// Returns `true` if `path` looks like a supported C/C++ compiler executable name.
 pub(crate) fn is_cc_compiler(path: &str) -> bool {
-    let fname = Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let fname = file_name_lower(path);
     let stem = fname.strip_suffix(".exe").unwrap_or(&fname);
     if matches!(
         stem,
@@ -53,11 +57,7 @@ pub(crate) fn is_cc_compiler(path: &str) -> bool {
 }
 
 fn compiler_kind(compiler: &str) -> CompilerKind {
-    let fname = Path::new(compiler)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let fname = file_name_lower(compiler);
     let stem = fname.strip_suffix(".exe").unwrap_or(&fname);
     if matches!(stem, "cl" | "clang-cl") {
         CompilerKind::Msvc
@@ -314,6 +314,41 @@ fn normalize_cc_text(raw: &[u8]) -> Vec<u8> {
     res.into_bytes()
 }
 
+/// Absolute paths of every file named by the line markers (`#line 1 "x"`, `# 1 "x"`) of a
+/// preprocessor run, or `None` if there are no markers.
+pub(crate) fn preprocessed_files(pp: &[u8]) -> Option<Vec<String>> {
+    let cwd = std::env::current_dir().ok()?;
+    let mut raw_names: BTreeSet<&[u8]> = BTreeSet::new();
+    for line in pp.split(|&b| b == b'\n') {
+        let line = line.trim_ascii_start();
+        let Some(rest) = line.strip_prefix(b"#") else {
+            continue;
+        };
+        let rest = rest
+            .strip_prefix(b"line")
+            .unwrap_or(rest)
+            .trim_ascii_start();
+        if !rest.first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        let open = rest.iter().position(|&b| b == b'"');
+        let close = rest.iter().rposition(|&b| b == b'"');
+        if let (Some(a), Some(b)) = (open, close)
+            && a < b
+        {
+            raw_names.insert(&rest[a + 1..b]);
+        }
+    }
+    let files: Vec<String> = raw_names
+        .into_iter()
+        .map(|n| String::from_utf8_lossy(n).replace("\\\\", "\\"))
+        // `<built-in>` and the working-directory marker of `-g` are not files.
+        .filter(|n| !n.starts_with('<') && !n.ends_with("//"))
+        .map(|n| cas::normalize_lexical(&cwd.join(n).to_string_lossy()))
+        .collect();
+    (!files.is_empty()).then_some(files)
+}
+
 fn exec_passthrough(compiler: &str, args: &[String]) -> i32 {
     match Command::new(compiler).args(args).status() {
         Ok(s) => s.code().unwrap_or(1),
@@ -357,6 +392,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
         return exec_passthrough(compiler, cc_args);
     };
 
+    let guard = InputGuard::new();
     // Run preprocessor pass. On any error, fail closed to the real compiler so diagnostics match verbatim.
     let mut pp_cmd = Command::new(compiler);
     if parsed.kind == CompilerKind::Msvc {
@@ -390,7 +426,7 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
     let cas_dir = cas::default_cas_dir(target_hint.as_deref());
 
     let mut h = Hasher::new();
-    h.update_str("cargo-nitro-cc-v1");
+    h.update_str("cargo-nitro-cc-v2");
     h.update_str(&compiler_identity(compiler));
     for a in &parsed.key_args {
         let norm = normalize_cc_text(a.as_bytes());
@@ -437,6 +473,19 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
         return out.status.code().unwrap_or(1);
     }
 
+    // The key describes what the preprocessor pass read; the compiler read it all once more.
+    let proof = preprocessed_files(&pp_out.stdout)
+        .ok_or_else(|| "sources are unknown or were moved".to_string())
+        .and_then(|files| guard.verify(&files));
+    if let Err(why) = proof {
+        report_not_stored(Some(src_label), &why);
+        if log_on {
+            eprintln!("[cargo-nitro] CC-MISS {src_label}");
+        }
+        record_cc_stat("CC-MISS", &parsed.source);
+        return 0;
+    }
+
     if parsed.output.is_file()
         && let Some(parent) = edir.parent()
     {
@@ -469,4 +518,20 @@ pub fn run_cc_wrapper(args: &[String]) -> i32 {
     }
 
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preprocessed_files;
+
+    #[test]
+    fn line_markers_name_the_files() {
+        let pp = b"#line 1 \"C:\\\\x\\\\a.c\"\r\nint a;\r\n#pragma once\n# 1 \"<built-in>\"\n\
+                   # 1 \"/home/me//\"\n# 7 \"/usr/inc/b.h\" 1 3\n";
+        let files = preprocessed_files(pp).unwrap();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files.iter().any(|f| f.ends_with("/usr/inc/b.h")));
+        assert!(files.iter().any(|f| f.ends_with("a.c")));
+        assert_eq!(preprocessed_files(b"int a;\n"), None);
+    }
 }
