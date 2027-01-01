@@ -212,7 +212,10 @@ pub(crate) fn compute_compile_key(
     guard: &mut InputGuard,
 ) -> io::Result<String> {
     let mut h = Hasher::new();
-    h.update_str("cargo-nitro-rlink-v2");
+    h.update_str("cargo-nitro-rlink-v3");
+    // An `.rlink` names its objects and upstream rlibs by absolute path, so an entry is only
+    // good for the output directory that made it.
+    h.update_str(&cas::normalize_lexical(&out_dir.to_string_lossy()));
     h.update_str(rustc_ver);
 
     let expanded = wrapper::expand_response_files(args);

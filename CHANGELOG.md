@@ -2,6 +2,11 @@
 
 All notable changes to Cargo Nitro are documented in this file.
 
+## [0.3.1] - 2026-12-31
+
+### Fixed
+- **Link-only builds in a second target folder**: a cached binary was linked against the object files of the folder that first built it. The link failed, printed an error and fell back to a normal build. Such an entry is now used only for the folder that made it.
+
 ## [0.3.0] - 2026-12-31
 
 FerroJet is now **Cargo Nitro**: `cargo-nitro`, `nitro-driver`, and `CARGO_NITRO_*` instead of `FERROJET_*`.

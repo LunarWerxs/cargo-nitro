@@ -861,7 +861,7 @@ fn e2e_link_only_fast_path_on_upstream_body_edit() {
     .unwrap();
 
     let wrapper = bin_path();
-    let run_build = || {
+    let run_build_in = |tdir: &PathBuf| {
         let out = std::process::Command::new(&wrapper)
             .current_dir(&ws)
             .args([
@@ -871,7 +871,7 @@ fn e2e_link_only_fast_path_on_upstream_body_edit() {
                 "--driver",
                 &driver_path.to_string_lossy(),
             ])
-            .env("CARGO_TARGET_DIR", &tdir)
+            .env("CARGO_TARGET_DIR", tdir)
             .env("CARGO_NITRO_CAS_DIR", &cas_dir)
             .env("CARGO_NITRO_EARLY_CUTOFF", "1")
             .env("CARGO_NITRO_LINK_ONLY", "1")
@@ -896,6 +896,8 @@ fn e2e_link_only_fast_path_on_upstream_body_edit() {
             String::from_utf8_lossy(&out.stderr).to_string(),
         )
     };
+
+    let run_build = || run_build_in(&tdir);
 
     // 1. Cold build populates CAS + rlink cache: compute(10)=11, inl(10)=20 -> 31.
     let (ok1, v1, log1) = run_build();
@@ -929,6 +931,19 @@ fn e2e_link_only_fast_path_on_upstream_body_edit() {
         !log2.contains("E0460"),
         "must not emit E0460 mismatch:\n{log2}"
     );
+
+    // 3. A second target directory must not link against the first one's objects.
+    let (ok3, v3, log3) = run_build_in(&root.join("target2"));
+    assert!(ok3, "build in a second target directory failed:\n{log3}");
+    assert_eq!(v3, "41");
+    assert!(!log3.contains("error"), "failed link attempt:\n{log3}");
+
+    // 4. A clean rebuild of the first target directory still takes the fast path.
+    fs::remove_dir_all(&tdir).unwrap();
+    let (ok4, v4, log4) = run_build();
+    assert!(ok4, "clean rebuild failed:\n{log4}");
+    assert_eq!(v4, "41");
+    assert!(log4.contains("LINK-ONLY app_bin"), "log4:\n{log4}");
 
     let _ = fs::remove_dir_all(&root);
 }

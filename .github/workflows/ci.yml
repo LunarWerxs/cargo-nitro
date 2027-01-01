@@ -79,13 +79,15 @@ jobs:
           LOG1="$TMP_DIR/build1.log"
           LOG2="$TMP_DIR/build2.log"
           (cd "$TMP_DIR/proj" && CARGO_TARGET_DIR="$TMP_DIR/t1" "$BIN" build 2>&1 | tee "$LOG1")
-          grep -q "MISS fj_smoke" "$LOG1"
-          (cd "$TMP_DIR/proj" && CARGO_TARGET_DIR="$TMP_DIR/t2" "$BIN" build 2>&1 | tee "$LOG2")
-          grep -q "HIT  fj_smoke" "$LOG2"
+          ! grep -qE "(HIT |LINK-ONLY) fj_smoke" "$LOG1" || exit 1
+          # A clean rebuild restores the binary through the link-only cache.
+          rm -rf "$TMP_DIR/t1"
+          (cd "$TMP_DIR/proj" && CARGO_TARGET_DIR="$TMP_DIR/t1" "$BIN" build 2>&1 | tee "$LOG2")
+          grep -qE "(HIT |LINK-ONLY) fj_smoke" "$LOG2"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            OUT="$("$TMP_DIR/t2/debug/fj_smoke.exe")"
+            OUT="$("$TMP_DIR/t1/debug/fj_smoke.exe")"
           else
-            OUT="$("$TMP_DIR/t2/debug/fj_smoke")"
+            OUT="$("$TMP_DIR/t1/debug/fj_smoke")"
           fi
           test "$OUT" = "cargo-nitro-smoke-ok"
           echo "Smoke test passed: $OUT"
