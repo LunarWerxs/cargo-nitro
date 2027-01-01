@@ -195,7 +195,10 @@ pub(crate) fn parse_cc_invocation(
         }
 
         if !a.starts_with('-')
-            && !(kind == CompilerKind::Msvc && a.starts_with('/'))
+            // `/x` is a flag for MSVC, but clang-cl on Unix is also given absolute paths.
+            && !(kind == CompilerKind::Msvc
+                && a.starts_with('/')
+                && (cfg!(windows) || !Path::new(a).is_file()))
             && is_c_source(a)
         {
             sources.push(a.clone());

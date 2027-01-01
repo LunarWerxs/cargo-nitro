@@ -66,6 +66,8 @@ impl Project {
             .args(["build", "--quiet"])
             .env("CARGO_TARGET_DIR", self.root.join(target))
             .env("RUSTC_WRAPPER", self.wrapper)
+            // `build_with_edit` watches the incremental directory; CI turns it off by default.
+            .env("CARGO_INCREMENTAL", "1")
             .env("CARGO_NITRO_CAS_DIR", self.root.join("cas"))
             .env("CARGO_NITRO_STATS_FILE", self.root.join("stats.log"))
             .stdout(Stdio::null())
