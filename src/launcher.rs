@@ -326,25 +326,34 @@ fn has_target_flag(cargo_args: &[String]) -> bool {
 }
 
 fn append_rustflag(cmd: &mut Command, flag: &str) {
-    if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-        if !encoded.contains(flag) {
-            let new_val = if encoded.is_empty() {
-                flag.to_string()
-            } else {
-                format!("{encoded}\x1f{flag}")
-            };
-            cmd.env("CARGO_ENCODED_RUSTFLAGS", new_val);
+    append_rustflags(cmd, &[flag]);
+}
+
+/// Add `flags` to the caller's own rustflags. Starts from this process's environment, so a later
+/// call replaces what an earlier one added: flags that belong together go in one call.
+fn append_rustflags(cmd: &mut Command, flags: &[&str]) {
+    let (var, sep) = if std::env::var("CARGO_ENCODED_RUSTFLAGS").is_ok() {
+        ("CARGO_ENCODED_RUSTFLAGS", "\x1f")
+    } else {
+        ("RUSTFLAGS", " ")
+    };
+    cmd.env(
+        var,
+        join_rustflags(&std::env::var(var).unwrap_or_default(), flags, sep),
+    );
+}
+
+fn join_rustflags(current: &str, flags: &[&str], sep: &str) -> String {
+    let mut all = current.to_string();
+    for flag in flags {
+        if !all.contains(flag) {
+            if !all.is_empty() {
+                all.push_str(sep);
+            }
+            all.push_str(flag);
         }
-        return;
     }
-    let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    if !flags.contains(flag) {
-        if !flags.is_empty() {
-            flags.push(' ');
-        }
-        flags.push_str(flag);
-    }
-    cmd.env("RUSTFLAGS", flags);
+    all
 }
 
 fn detect_windows_lld_link(toolchain: Option<&str>) -> Option<PathBuf> {
@@ -513,6 +522,7 @@ fn detect_windows_rust_lld(toolchain: Option<&str>) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+/// A linker named `ld.lld`, the name `-fuse-ld=lld` looks for.
 fn find_bundled_unix_lld(toolchain: Option<&str>) -> Option<PathBuf> {
     let mut cmd = Command::new("rustc");
     if let Some(tc) = toolchain {
@@ -529,10 +539,6 @@ fn find_bundled_unix_lld(toolchain: Option<&str>) -> Option<PathBuf> {
             let cand = ent.path().join("bin").join("gcc-ld").join("ld.lld");
             if cand.is_file() {
                 return Some(cand);
-            }
-            let cand2 = ent.path().join("bin").join("rust-lld");
-            if cand2.is_file() {
-                return Some(cand2);
             }
         }
     }
@@ -726,8 +732,12 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
                         "target.x86_64-pc-windows-msvc.linker=\"{escaped}\""
                     ));
                 } else if cfg!(unix) {
-                    let escaped = lld.to_string_lossy();
-                    append_rustflag(&mut cmd, &format!("-Clink-arg=--ld-path={escaped}"));
+                    // GCC has no `--ld-path`; `-B` plus `-fuse-ld` works for GCC and Clang.
+                    let dir = lld.parent().unwrap_or(&lld).display();
+                    append_rustflags(
+                        &mut cmd,
+                        &[&format!("-Clink-arg=-B{dir}"), "-Clink-arg=-fuse-ld=lld"],
+                    );
                 }
             }
         } else {
@@ -960,4 +970,15 @@ fn run_cargo(subcmd: &str, args: &[String]) -> i32 {
     }
     cas::maybe_auto_prune(&cas::default_cas_dir(None));
     code
+}
+
+#[cfg(test)]
+mod rustflag_tests {
+    use super::join_rustflags;
+
+    #[test]
+    fn flags_added_together_are_all_kept() {
+        assert_eq!(join_rustflags("", &["-a", "-b"], " "), "-a -b");
+        assert_eq!(join_rustflags("-x", &["-a", "-x"], "\x1f"), "-x\x1f-a");
+    }
 }

@@ -487,6 +487,8 @@ fn e2e_cc_wrapper_caches_c_compile_and_invalidates_on_header_edit() {
 
     let wrapper = bin_path();
     let run_cc = |obj_name: &str| {
+        // Sources written in the last few milliseconds are never cached, by design.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         let obj = root.join(obj_name);
         let out = std::process::Command::new(&wrapper)
             .arg("--cc-wrapper")

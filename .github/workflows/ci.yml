@@ -23,7 +23,7 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo test --no-fail-fast
 
   driver:
     name: Driver + Smoke (${{ matrix.os }})
