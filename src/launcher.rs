@@ -109,7 +109,7 @@ pub fn run_launcher(subcmd: &str, args: &[String]) -> i32 {
         "build" | "test" | "check" | "run" | "clippy" => run_cargo(subcmd, args),
         other => {
             eprintln!(
-                "cargo-nitro: unknown subcommand '{other}' (expected build|test|check|run|clippy|status|cache-prune|cache-clear)"
+                "cargo-nitro: unknown subcommand '{other}' (expected build|test|check|run|clippy|status|doctor|cache-prune|cache-clear)"
             );
             2
         }
@@ -250,7 +250,7 @@ pub(crate) fn resolve_rustc_path(toolchain: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-fn find_on_path(bin_name: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(bin_name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
         let candidate = dir.join(bin_name);
@@ -356,7 +356,7 @@ fn join_rustflags(current: &str, flags: &[&str], sep: &str) -> String {
     all
 }
 
-fn detect_windows_lld_link(toolchain: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn detect_windows_lld_link(toolchain: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = find_on_path("lld-link.exe") {
         return Some(p);
     }

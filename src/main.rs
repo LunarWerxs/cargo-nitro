@@ -1,6 +1,7 @@
 mod cas;
 mod cc_wrapper;
 mod depfile;
+mod doctor;
 mod hash;
 mod inputs;
 mod launcher;
@@ -34,6 +35,7 @@ fn print_usage() {
            cargo nitro run   [flags...] [cargo args...]\n\
            cargo nitro clippy [cargo args...]\n\
            cargo nitro status\n\
+           cargo nitro doctor\n\
            cargo nitro cache-prune [--dry-run]\n\
            cargo nitro cache-clear\n\
            cargo nitro update [--check]\n\
@@ -65,6 +67,9 @@ fn main() {
         }
         "update" => {
             std::process::exit(update::run_update(&args[1..]));
+        }
+        "doctor" => {
+            std::process::exit(doctor::run_doctor());
         }
         "auto-update" => {
             std::process::exit(update::run_auto_update(&args[1..]));
